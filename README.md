@@ -2,13 +2,7 @@
 
 Cross-platform network diagnostics: **real ICMP ping** (loss + jitter), DNS resolution with TTL cache, TCP connectivity, HTTP time-to-first-byte, and Cloudflare-backed speed tests — with a CLI, an interactive **TUI**, and a **self-contained web dashboard**.
 
-Three implementations live here:
-
-| | Status | Notes |
-|---|---|---|
-| **Rust engine** (`rust_engine/`) | ✅ **flagship, v0.2.0** | Fast, fully parallel, single static binary, TUI + web dashboard + JSON + benchmark mode |
-| Go (`cmd/`, `pkg/`) | 🟡 legacy | Original implementation; checks run sequentially, ping falls back to UDP probes without root |
-| Python (`network-diagnostic.py`) | 🟡 minimal | Stdlib-only quick checker |
+This repo contains one implementation: the **Rust engine** (`rust_engine/`, v0.2.0) — fully parallel checks, a single static binary, TUI + web dashboard + JSON + benchmark mode. The original Go implementation and the minimal Python checker were retired after the rewrite; they remain in git history and in the [v0.1.0 release](https://github.com/TchomboW/Network-Diagnostic-tools/releases/tag/v0.1.0).
 
 ## Download — Windows 11 (no installation)
 
@@ -22,7 +16,7 @@ Single static `.exe`. Download, double-click (or run in Terminal). No runtime, n
 | Linux | x86_64 | [network_tool-linux-amd64.tar.gz](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest/download/network_tool-linux-amd64.tar.gz) |
 | Linux | ARM64 | build with an `aarch64-unknown-linux-gnu` cross toolchain (see `rust_engine/README.md`) |
 
-> **ICMP note:** true raw-socket ICMP needs elevation on Windows/Linux (run the terminal *as Administrator*, or grant `CAP_NET_RAW` on Linux). Without it the tool still works and reports latency via a **TCP handshake fallback, explicitly labeled `tcp-fallback`** — a real round trip, unlike the old UDP-probe numbers which measured local syscalls (~0 ms). macOS works unprivileged.
+> **ICMP note:** true raw-socket ICMP needs elevation on Windows/Linux (run the terminal *as Administrator*, or grant `CAP_NET_RAW` on Linux). Without it the tool still works and reports latency via a **TCP handshake fallback, explicitly labeled `tcp-fallback`** — a real round trip, unlike the retired Go version's UDP-probe numbers which measured local syscalls (~0 ms). macOS works unprivileged.
 
 ```powershell
 # Windows: one-shot check, then watch mode
@@ -32,7 +26,7 @@ Single static `.exe`. Download, double-click (or run in Terminal). No runtime, n
 .\network_tool.exe --web          # http://localhost:8080
 ```
 
-## Usage (Rust engine)
+## Usage
 
 ```
 network_tool [OPTIONS]
@@ -78,17 +72,17 @@ $ network_tool -t cloudflare.com
 
 ### Web dashboard API
 
-The Rust dashboard is **fully self-contained** (no CDN, works offline) and adds endpoints beyond the Go original:
+The dashboard is **fully self-contained** (no CDN, works offline):
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/api/metrics` | GET | Flat metrics (Go-compatible schema) |
-| `/api/report` | GET | **New:** full structured report |
-| `/api/history?n=60` | GET | **New:** recent runs for charts |
+| `/api/metrics` | GET | Flat metrics (schema-compatible with the retired Go dashboard) |
+| `/api/report` | GET | Full structured report |
+| `/api/history?n=60` | GET | Recent runs for charts |
 | `/api/set-target` | POST | Change target (`{"target":"…"}`), triggers immediate run |
 | `/api/toggle-pause` | POST | Pause/resume monitoring (optionally `{"pause":true/false}`) |
 
-## What the Rust rewrite improves
+## Why the Rust rewrite (measured vs the retired Go original)
 
 | Area | Go original | Rust engine |
 |---|---|---|
@@ -97,16 +91,14 @@ The Rust dashboard is **fully self-contained** (no CDN, works offline) and adds 
 | Jitter / loss | Not computed in CLI path | RFC 3550-style jitter + loss % on every run |
 | DNS | Resolved every time | **TTL cache** (60 s) with hit/miss stats |
 | Speed test | Blocks until done, no deadline | Streamed counting + hard deadline — a stalled link can't hang a run |
-| TUI | Promised in README, never shipped | **Shipped** (ratatui): live panels, sparklines, event log, pause/run-now |
+| TUI | Promised, never shipped | **Shipped** (ratatui): live panels, sparklines, event log, pause/run-now |
 | Web UI | htmx + Chart.js from CDN | **Zero dependencies**, offline-capable, plus report/history APIs |
 | Machine-readable output | None | `--json` (pretty or NDJSON) + exit codes |
 | Benchmarking | None | `--bench N` with min/avg/p95/max table |
 | Binary (Windows) | ~13.8 MB | **~5.7 MB static**, zero DLL dependencies |
 | CPU time (measured) | 5.96 s per 60 s window | **3.36 s per 60 s window (−44 %)** |
 
-### Measured benchmark — 2026-12-08, M2 Max, target 8.8.8.8
-
-60-second monitoring windows, same target, both binaries back-to-back (speed test included — it dominates wall time on both):
+Benchmark — 2026-12-08, M2 Max, target 8.8.8.8: 60-second monitoring windows, same target, both binaries back-to-back (speed test included — it dominates wall time on both):
 
 ```
 Go original : 24 full runs / 60.7 s   (user 1.38 s + sys 4.58 s CPU)
@@ -117,8 +109,6 @@ Internal `--bench 5` breakdown (ms): ping avg 26–58, DNS 0 (cached), TCP 9–1
 
 ## Build from source
 
-### Rust (flagship)
-
 ```bash
 cd rust_engine
 cargo build --release            # native → target/release/network_tool
@@ -126,57 +116,46 @@ cargo test                       # 35 tests, loopback-only (no internet needed)
 cargo clippy --all-targets       # must be warning-free
 
 # Portable Windows .exe from macOS/Linux (needs: brew/apt mingw-w64 + rustup target add x86_64-pc-windows-gnu)
-make -f Makefile rust-windows    # or: cargo build --release --target x86_64-pc-windows-gnu
+make rust-windows                # or: cargo build --release --target x86_64-pc-windows-gnu
 # .cargo/config.toml links a static CRT → the .exe has zero external dependencies
 ```
 
-### Go (legacy)
-
-```bash
-make build          # → ./bin/network_tool
-go test ./...
-```
-
-### Python
-
-```bash
-python3 network-diagnostic.py google.com --interval 5 --count 3
-```
+Root `Makefile` targets: `make build` · `make test` · `make run ARGS="-t example.com"` · `make rust-windows` · `make help`.
 
 ## Architecture
 
 ```
 Network-Diagnostic-tools/
-├── rust_engine/               # ★ Rust engine v0.2.0 (see rust_engine/README.md)
+├── rust_engine/                    # ★ the tool (see rust_engine/README.md)
 │   ├── src/
-│   │   ├── main.rs            # CLI: clap flags, modes, exit codes
-│   │   ├── engine.rs          # parallel orchestration (JoinSet-style futures)
-│   │   ├── icmp.rs            # raw ICMP + labeled TCP fallback + jitter/loss stats
-│   │   ├── dns.rs             # resolver with TTL cache
+│   │   ├── main.rs                 # CLI: clap flags, modes, exit codes
+│   │   ├── engine.rs               # parallel orchestration (concurrent futures)
+│   │   ├── icmp.rs                 # raw ICMP + labeled TCP fallback + jitter/loss stats
+│   │   ├── dns.rs                  # resolver with TTL cache
 │   │   ├── tcp.rs  http.rs  speed.rs
-│   │   ├── issues.rs          # threshold-based issue detection
-│   │   ├── report.rs          # JSON schema (Go-compatible flat metrics + full report)
-│   │   ├── tui.rs             # ratatui dashboard
-│   │   ├── web.rs             # axum API + embedded UI
-│   │   ├── bench.rs           # timing benchmark mode
-│   │   └── config.rs          # target normalization, duration parsing
-│   ├── web_ui/                # self-contained HTML/CSS/JS (compiled into the binary)
-│   └── tests/integration.rs   # end-to-end loopback tests
-├── cmd/ pkg/ network/ utils/  # Go implementation (legacy)
-├── network-diagnostic.py      # Python implementation (minimal)
-├── web/                       # Go dashboard assets
-└── docs/                      # API reference + planning docs
+│   │   ├── issues.rs               # threshold-based issue detection
+│   │   ├── report.rs               # JSON schema (flat metrics + full report)
+│   │   ├── tui.rs                  # ratatui dashboard
+│   │   ├── web.rs                  # axum API + embedded UI
+│   │   ├── bench.rs                # timing benchmark mode
+│   │   └── config.rs               # target normalization, duration parsing
+│   ├── web_ui/                     # self-contained HTML/CSS/JS (compiled into the binary)
+│   └── tests/integration.rs        # end-to-end loopback tests
+├── .github/workflows/release.yml   # tag-triggered release builds (all platforms)
+├── Makefile                        # rust-build / rust-test / rust-windows helpers
+├── THIRD-PARTY-LICENSES.md         # notices for the 224 bundled crates
+├── LICENSE                         # MIT
+└── releases/                       # local & gitignored — verified official assets
 ```
 
 ## Testing
 
 ```bash
-cd rust_engine && cargo test && cargo clippy --all-targets   # Rust: 35 tests + lint gate
-go test ./...                                                  # Go
-cargo test -- --ignored                                        # Rust live-internet test (optional)
+cd rust_engine && cargo test && cargo clippy --all-targets   # 35 tests + lint gate
+cargo test -- --ignored                                        # live-internet test (optional)
 ```
 
-All Rust unit/integration tests run against loopback only — CI and offline machines pass without internet.
+All unit/integration tests run against loopback only — CI and offline machines pass without internet.
 
 ## License
 
