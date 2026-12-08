@@ -2,7 +2,15 @@
 
 Cross-platform network diagnostics: **real ICMP ping** (loss + jitter), DNS resolution with TTL cache, TCP connectivity, HTTP time-to-first-byte, and Cloudflare-backed speed tests — with a CLI, an interactive **TUI**, and a **self-contained web dashboard**.
 
-This repo contains one implementation: the **Rust engine** (`rust_engine/`, v0.2.0) — fully parallel checks, a single static binary, TUI + web dashboard + JSON + benchmark mode. The original Go implementation and the minimal Python checker were retired after the rewrite; they remain in git history and in the [v0.1.0 release](https://github.com/TchomboW/Network-Diagnostic-tools/releases/tag/v0.1.0).
+This repo ships **three implementations**:
+
+| Implementation | Role | Status |
+|---|---|---|
+| **Rust engine** (`rust_engine/`, v0.2.0) | ★ primary — the released binary: parallel checks, single static executable, TUI + web + JSON + benchmark mode | released via CI |
+| **Go engine** (`cmd/`, v0.2.0) | full-featured source implementation — same feature set as Rust (parallel, real ICMP + labeled fallback, DNS cache, jitter/loss, JSON, exit codes, web dashboard) | source-maintained |
+| **Python checker** (`network-diagnostic.py`) | minimal fast checker — single file, **stdlib only**, parallel checks, no speed test by design | source-maintained |
+
+The retired v0.1.0 Go original remains in git history and in the [v0.1.0 release](https://github.com/TchomboW/Network-Diagnostic-tools/releases/tag/v0.1.0).
 
 ## Download — Windows 11 (no installation)
 
@@ -16,7 +24,7 @@ Single static `.exe`. Download, double-click (or run in Terminal). No runtime, n
 | Linux | x86_64 | [network_tool-linux-amd64.tar.gz](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest/download/network_tool-linux-amd64.tar.gz) |
 | Linux | ARM64 | build with an `aarch64-unknown-linux-gnu` cross toolchain (see `rust_engine/README.md`) |
 
-> **ICMP note:** true raw-socket ICMP needs elevation on Windows/Linux (run the terminal *as Administrator*, or grant `CAP_NET_RAW` on Linux). Without it the tool still works and reports latency via a **TCP handshake fallback, explicitly labeled `tcp-fallback`** — a real round trip, unlike the retired Go version's UDP-probe numbers which measured local syscalls (~0 ms). macOS works unprivileged.
+> **ICMP note:** true raw-socket ICMP needs elevation on Windows/Linux (run the terminal *as Administrator*, or grant `CAP_NET_RAW` on Linux). Without it the tool still works and reports latency via a **TCP handshake fallback, explicitly labeled `tcp-fallback`** — a real round trip, unlike the retired v0.1.0 Go UDP-probe numbers which measured local syscalls (~0 ms). The current Go engine behaves identically (real ICMP where permitted, labeled fallback otherwise). macOS works unprivileged.
 
 ```powershell
 # Windows: one-shot check, then watch mode
@@ -54,7 +62,7 @@ Output:
   -h, --version        help / version
 ```
 
-**Exit codes:** `0` clean · `2` issues detected (single run) · `1` usage error — script- and health-check-friendly.
+**Exit codes:** `0` clean · `2` issues detected (single run) · `1` usage error — script- and health-check-friendly. The Go engine uses the same contract.
 
 ### Example
 
@@ -72,19 +80,54 @@ $ network_tool -t cloudflare.com
 
 ### Web dashboard API
 
-The dashboard is **fully self-contained** (no CDN, works offline):
+The Rust dashboard is **fully self-contained** (no CDN, works offline):
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/api/metrics` | GET | Flat metrics (schema-compatible with the retired Go dashboard) |
+| `/api/metrics` | GET | Flat metrics (schema-compatible with the Go dashboard) |
 | `/api/report` | GET | Full structured report |
 | `/api/history?n=60` | GET | Recent runs for charts |
 | `/api/set-target` | POST | Change target (`{"target":"…"}`), triggers immediate run |
 | `/api/toggle-pause` | POST | Pause/resume monitoring (optionally `{"pause":true/false}`) |
 
-## Why the Rust rewrite (measured vs the retired Go original)
+## Go engine (`cmd/`) — source build
 
-| Area | Go original | Rust engine |
+Full-featured, mirroring the Rust engine: parallel check fan-out (wall time = slowest check, not the sum), real ICMP with id/seq reply matching and an explicitly labeled `tcp-fallback`, 60 s DNS TTL cache (`utils/`), jitter/loss stats, deadline-bound speed tests, `--json` + exit codes (0/1/2), and an embedded web dashboard (`-web`).
+
+```bash
+go build -o network_tool-go ./cmd            # CLI + web dashboard
+go build -o ndt-tui -tags tui ./cmd/tui      # interactive TUI (build-tagged)
+
+./network_tool-go -once -target example.com              # one-shot report
+./network_tool-go -once -target example.com -json        # JSON (script/health-check use)
+./network_tool-go -once -target example.com -no-speed    # skip bandwidth test (fast)
+./network_tool-go -target example.com                    # watch mode (Ctrl-C to stop)
+./network_tool-go -web -port 8080                        # dashboard
+```
+
+Flags: `-target -count -interval -duration -timeout -speed-timeout -once -json -no-speed -verbose -version -web -port`. Targets accept IP, hostname, `host:port`, or URL (scheme/path stripped for DNS/ping; the URL is kept for the HTTP check).
+
+Measured 2026-12-08 (M2 Max, example.com): full run **3.7 s** (speed-test dominated), `-no-speed` run **0.06 s** — vs the v0.1.0 Go original's sequential checks. On a target with slow HTTP/DNS the gap widens: the old engine paid the *sum* of every check, the new one only the *max*.
+
+Tests: `cd utils && go test -race ./...` (DNS cache suite, race-detector clean) + `go vet ./cmd/...`. CI (`.github/workflows/go.yml`) builds, vets, and race-tests both engines' entry points on push/PR.
+
+## Python minimal checker (`network-diagnostic.py`)
+
+Single file, **stdlib only** — no pip install, runs anywhere Python 3.8+ exists. Parallel checks via `ThreadPoolExecutor`, real ICMP where permitted with labeled TCP-connect fallback, TLS certificate CN extraction, HTTP TTFB, JSON output, exit codes 0/1/2. **No speed test by design** — it is the fast minimal checker; the Rust/Go engines own full diagnostics.
+
+```bash
+./network-diagnostic.py example.com                  # human-readable report
+./network-diagnostic.py example.com --count 4 --json # JSON report
+./network-diagnostic.py https://example.com/path     # URL targets normalized
+```
+
+Flags: `--count N --interval S --timeout S --tcp-port P --json`. Exit codes: `0` clean · `2` issues · `1` usage error.
+
+## Why Rust is the primary engine (historical comparison)
+
+The table below compares the **retired v0.1.0 Go original** with the Rust engine — the motivation for the rewrite. The current Go source (v0.2.0) has since adopted every fix listed here; Rust remains the release vehicle because of the single static ~5.7 MB binary with zero runtime dependencies.
+
+| Area | Go original (v0.1.0) | Rust engine |
 |---|---|---|
 | Check execution | Sequential (ping → DNS → TCP → HTTP → speed) | **All parallel**; ping starts the moment DNS lands (cached afterwards) |
 | Ping without root | UDP "probe" — measures local syscalls, ~0 ms | Real ICMP where permitted; otherwise labeled **TCP-connect fallback** (real RTT) |
@@ -101,8 +144,8 @@ The dashboard is **fully self-contained** (no CDN, works offline):
 Benchmark — 2026-12-08, M2 Max, target 8.8.8.8: 60-second monitoring windows, same target, both binaries back-to-back (speed test included — it dominates wall time on both):
 
 ```
-Go original : 24 full runs / 60.7 s   (user 1.38 s + sys 4.58 s CPU)
-Rust engine : 24 full runs / 62.2 s   (user 0.86 s + sys 2.51 s CPU)  → −44 % CPU
+Go original (v0.1.0) : 24 full runs / 60.7 s   (user 1.38 s + sys 4.58 s CPU)
+Rust engine          : 24 full runs / 62.2 s   (user 0.86 s + sys 2.51 s CPU)  → −44 % CPU
 ```
 
 Internal `--bench 5` breakdown (ms): ping avg 26–58, DNS 0 (cached), TCP 9–16, HTTP TTFB 17–96 — all concurrent; total run time is bounded by the Cloudflare speed test, as designed.
@@ -110,6 +153,7 @@ Internal `--bench 5` breakdown (ms): ping avg 26–58, DNS 0 (cached), TCP 9–1
 ## Build from source
 
 ```bash
+# Rust engine (primary)
 cd rust_engine
 cargo build --release            # native → target/release/network_tool
 cargo test                       # 35 tests, loopback-only (no internet needed)
@@ -120,13 +164,13 @@ make rust-windows                # or: cargo build --release --target x86_64-pc-
 # .cargo/config.toml links a static CRT → the .exe has zero external dependencies
 ```
 
-Root `Makefile` targets: `make build` · `make test` · `make run ARGS="-t example.com"` · `make rust-windows` · `make help`.
+Root `Makefile` targets: `make build` · `make test` · `make run ARGS="-t example.com"` · `make rust-windows` · `make go-build` · `make go-tui` · `make go-test` · `make go-run ARGS="-once -target example.com"` · `make py-smoke` · `make help`.
 
 ## Architecture
 
 ```
 Network-Diagnostic-tools/
-├── rust_engine/                    # ★ the tool (see rust_engine/README.md)
+├── rust_engine/                    # ★ the released tool (see rust_engine/README.md)
 │   ├── src/
 │   │   ├── main.rs                 # CLI: clap flags, modes, exit codes
 │   │   ├── engine.rs               # parallel orchestration (concurrent futures)
@@ -141,8 +185,18 @@ Network-Diagnostic-tools/
 │   │   └── config.rs               # target normalization, duration parsing
 │   ├── web_ui/                     # self-contained HTML/CSS/JS (compiled into the binary)
 │   └── tests/integration.rs        # end-to-end loopback tests
-├── .github/workflows/release.yml   # tag-triggered release builds (all platforms)
-├── Makefile                        # rust-build / rust-test / rust-windows helpers
+├── cmd/                            # Go engine CLI (web dashboard embedded)
+│   ├── main.go                     # parallel fan-out, ICMP+fallback, JSON, exit codes
+│   ├── tui/                        # Go TUI — build with -tags tui
+│   └── web/                        # dashboard static assets + template
+├── utils/                          # Go DNS TTL cache (module network_tool/utils)
+├── lib/  tools/                    # Go support modules (monitor lib, perf tools)
+├── network-diagnostic.py           # Python minimal checker (stdlib only)
+├── go.mod  go.sum                  # Go module graph (cmd + nested modules)
+├── .github/workflows/
+│   ├── release.yml                 # tag-triggered Rust release builds (all platforms)
+│   └── go.yml                      # Go build/vet/race-test + Python syntax gate
+├── Makefile                        # rust-* / go-* / py-smoke helpers
 ├── THIRD-PARTY-LICENSES.md         # notices for the 224 bundled crates
 ├── LICENSE                         # MIT
 └── releases/                       # local & gitignored — verified official assets
@@ -153,9 +207,14 @@ Network-Diagnostic-tools/
 ```bash
 cd rust_engine && cargo test && cargo clippy --all-targets   # 35 tests + lint gate
 cargo test -- --ignored                                        # live-internet test (optional)
+
+cd utils && go test -race ./...                                # Go DNS cache suite (race-clean)
+go vet ./cmd/...                                               # Go static analysis
+go build -o /tmp/ndt-go ./cmd && go build -o /tmp/ndt-tui -tags tui ./cmd/tui
+python3 -m py_compile network-diagnostic.py                    # Python syntax gate
 ```
 
-All unit/integration tests run against loopback only — CI and offline machines pass without internet.
+All Rust unit/integration tests run against loopback only — CI and offline machines pass without internet. The Go utils suite resolves IP literals only — also offline-safe.
 
 ## License
 

@@ -2,7 +2,7 @@
 
 RUST_DIR=rust_engine
 
-.PHONY: all build test run clean help rust-build rust-test rust-windows rust-clean
+.PHONY: all build test run clean help rust-build rust-test rust-windows rust-clean go-build go-tui go-test go-run go-clean py-smoke
 
 all: build
 
@@ -32,12 +32,41 @@ rust-windows:
 	cd $(RUST_DIR) && cargo build --release --target x86_64-pc-windows-gnu
 	@echo "Binary: $(RUST_DIR)/target/x86_64-pc-windows-gnu/release/network_tool.exe"
 
+## go-build: Build the Go engine CLI (bin/network_tool-go)
+go-build:
+	@echo "Building Go engine..."
+	go build -o bin/network_tool-go ./cmd
+	@echo "Binary: bin/network_tool-go"
+
+## go-tui: Build the Go TUI (build-tagged: -tags tui)
+go-tui:
+	go build -o bin/ndt-tui -tags tui ./cmd/tui
+	@echo "Binary: bin/ndt-tui"
+
+## go-test: Go engine checks — vet + utils race suite + Python syntax gate
+go-test:
+	go vet ./cmd/...
+	cd utils && go test -race ./...
+	python3 -m py_compile network-diagnostic.py
+
+## go-run: One-shot Go diagnostic (pass ARGS, e.g. make go-run ARGS="-once -target example.com")
+go-run: go-build
+	./bin/network_tool-go $(ARGS)
+
+## go-clean: Remove Go build artifacts
+go-clean:
+	rm -rf bin
+
+## py-smoke: Run the Python minimal checker once (example.com, 2 probes)
+py-smoke:
+	python3 network-diagnostic.py example.com --count 2
+
 ## rust-clean: Remove Rust build artifacts
 rust-clean:
 	cd $(RUST_DIR) && cargo clean
 
 ## clean: Remove build artifacts
-clean: rust-clean
+clean: rust-clean go-clean
 
 ## help: Show this help message
 help:
