@@ -16,10 +16,11 @@ Single static `.exe`. Download, double-click (or run in Terminal). No runtime, n
 
 | Platform | Architecture | Download |
 |---|---|---|
-| **Windows** | x86_64 | [network_tool-windows-amd64.zip](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest) |
-| macOS | Apple Silicon | [network_tool-darwin-arm64.zip](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest) |
-| macOS | Intel | [network_tool-darwin-amd64.zip](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest) |
-| Linux | x86_64 | [network_tool-linux-amd64.tar.gz](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest) |
+| **Windows** | x86_64 | [network_tool-windows-amd64.exe](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest/download/network_tool-windows-amd64.exe) — bare exe, no zip |
+| macOS | Apple Silicon | [network_tool-darwin-arm64.tar.gz](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest/download/network_tool-darwin-arm64.tar.gz) |
+| macOS | Intel | [network_tool-darwin-amd64.tar.gz](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest/download/network_tool-darwin-amd64.tar.gz) |
+| Linux | x86_64 | [network_tool-linux-amd64.tar.gz](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest/download/network_tool-linux-amd64.tar.gz) |
+| Linux | ARM64 | build with an `aarch64-unknown-linux-gnu` cross toolchain (see `rust_engine/README.md`) |
 
 > **ICMP note:** true raw-socket ICMP needs elevation on Windows/Linux (run the terminal *as Administrator*, or grant `CAP_NET_RAW` on Linux). Without it the tool still works and reports latency via a **TCP handshake fallback, explicitly labeled `tcp-fallback`** — a real round trip, unlike the old UDP-probe numbers which measured local syscalls (~0 ms). macOS works unprivileged.
 
