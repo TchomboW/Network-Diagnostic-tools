@@ -180,4 +180,4 @@ All Rust unit/integration tests run against loopback only — CI and offline mac
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). The distributed binaries statically link 224 third-party crates (all permissive — MIT/Apache-2.0, BSD, Zlib, ISC, Unicode-3.0, CDLA); their full notices ship in [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).

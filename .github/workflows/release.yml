@@ -77,3 +77,9 @@ jobs:
           files: |
             ${{ env.ASSET }}
           generate_release_notes: true
+
+      - name: Attach third-party license notices (once — from the Linux job)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: THIRD-PARTY-LICENSES.md
