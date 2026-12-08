@@ -1,0 +1,79 @@
+name: release
+
+# Build portable v0.2.x assets whenever a version tag is pushed.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: network_tool-linux-amd64
+            pkg: tar
+          - os: ubuntu-latest
+            target: x86_64-pc-windows-gnu
+            asset: network_tool-windows-amd64.exe
+            pkg: none
+            mingw: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: network_tool-darwin-arm64
+            pkg: tar
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: network_tool-darwin-amd64
+            pkg: tar
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: rust_engine
+
+      - name: Install mingw-w64 (Windows cross)
+        if: matrix.mingw
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64
+
+      - name: Build
+        working-directory: rust_engine
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package
+        run: |
+          cd rust_engine/target/${{ matrix.target }}/release
+          case "${{ matrix.pkg }}" in
+            tar)
+              tar czf "$GITHUB_WORKSPACE/${{ matrix.asset }}.tar.gz" network_tool
+              echo "ASSET=${{ matrix.asset }}.tar.gz" >> "$GITHUB_ENV" ;;
+            none)
+              cp network_tool.exe "$GITHUB_WORKSPACE/${{ matrix.asset }}"
+              echo "ASSET=${{ matrix.asset }}" >> "$GITHUB_ENV" ;;
+          esac
+
+      - name: Smoke test (source jobs only — the .exe needs Windows or wine)
+        if: matrix.mingw != true
+        run: |
+          tar xzf "$GITHUB_WORKSPACE/${{ matrix.asset }}.tar.gz" -C "$GITHUB_WORKSPACE"
+          "$GITHUB_WORKSPACE/network_tool" --version
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.ASSET }}
+          generate_release_notes: true

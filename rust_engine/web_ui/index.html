@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Network Monitor</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%2358a6ff'/></svg>">
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="container">
+        <header class="header">
+            <div class="title-row">
+                <h1>Network Monitor</h1>
+                <span id="status-dot" class="dot dot-gray" title="status"></span>
+                <span id="status-text" class="status-text">connecting…</span>
+            </div>
+            <div class="controls">
+                <label for="target">Target:</label>
+                <input type="text" id="target" placeholder="8.8.8.8" autocomplete="off">
+                <button id="set-btn">Set</button>
+                <button id="pause-btn" class="secondary">Pause</button>
+                <span id="run-info" class="run-info"></span>
+            </div>
+        </header>
+
+        <div id="issue-banner" class="issue-banner hidden"></div>
+
+        <main class="metrics-grid" id="metrics-grid">
+            <!-- cards injected by app.js -->
+        </main>
+
+        <div class="charts">
+            <div class="chart-container">
+                <h3>Latency &amp; jitter (ms)</h3>
+                <canvas id="latency-chart"></canvas>
+            </div>
+            <div class="chart-container">
+                <h3>Throughput (Mbps)</h3>
+                <canvas id="speed-chart"></canvas>
+            </div>
+        </div>
+
+        <div class="logs">
+            <h3>Event Log</h3>
+            <div id="log-content"><p class="dim">waiting for data…</p></div>
+        </div>
+
+        <footer class="footer">
+            network_tool web dashboard — fully self-contained (no CDN), data refreshes every 2s
+        </footer>
+    </div>
+    <script src="/static/app.js"></script>
+</body>
+</html>

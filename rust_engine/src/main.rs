@@ -1,182 +1,269 @@
-use std::env;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+//! network_tool — CLI entry point.
+//!
+//! Modes: single diagnostic run (default), watch loop (--watch/--duration),
+//! TUI (--tui), web dashboard (--web), benchmark (--bench N).
 
-use axum::{
-    extract::State,
-    http::StatusCode,
-    routing::{get, post},
-    Json, Router,
+use clap::Parser;
+use network_tool::{
+    config::parse_duration,
+    engine::EngineConfig,
+    report::Report,
 };
-use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use std::process::exit;
+use std::time::{Duration, Instant};
 
-use network_diagnostic_engine::DiagnosticEngine;
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct WebMetrics {
-    pub latency_ms: f64,
-    pub target: String,
-    pub issue_detected: bool,
-    pub issue_summary: String,
-}
-
-#[derive(Clone)]
-pub struct AppState {
-    pub metrics: Arc<RwLock<WebMetrics>>,
-    pub engine: DiagnosticEngine,
-}
-
-#[derive(Deserialize)]
-struct SetTargetRequest {
+#[derive(Parser, Debug)]
+#[command(
+    name = "network_tool",
+    version,
+    about = "Fast, portable network diagnostics — ICMP ping, DNS, TCP, HTTP TTFB and speed test with CLI, TUI and web dashboard",
+    after_help = "Examples:\n  network_tool                          one-shot run against 8.8.8.8\n  network_tool -t example.com --json    machine-readable output\n  network_tool --watch -i 10s           keep monitoring every 10s\n  network_tool --tui                    interactive dashboard\n  network_tool --web --port 8080        browser dashboard\n  network_tool --bench 20               timing benchmark\n\nExit codes: 0 = clean, 2 = issues detected (single run), 1 = usage error.\nPing uses raw ICMP when the OS permits; otherwise a labeled TCP-connect\nfallback (real RTT, unlike the old UDP probe). On Windows/Linux run as\nAdministrator (or with CAP_NET_RAW) for true ICMP."
+)]
+struct Cli {
+    /// Target host to monitor (IP, hostname, or URL)
+    #[arg(short, long, default_value = "8.8.8.8")]
     target: String,
+    /// Monitoring interval for watch mode (e.g. 5s, 1m)
+    #[arg(short, long, default_value = "5s")]
+    interval: String,
+    /// Stop after this duration in watch mode (0 = infinite)
+    #[arg(short, long, default_value = "0s")]
+    duration: String,
+    /// Keep running forever (watch mode, ignores --duration)
+    #[arg(long)]
+    watch: bool,
+    /// Ping probes per run
+    #[arg(short, long, default_value = "4")]
+    count: u32,
+    /// Web dashboard mode
+    #[arg(long)]
+    web: bool,
+    /// Web dashboard port
+    #[arg(long, default_value = "8080")]
+    port: u16,
+    /// Interactive TUI dashboard
+    #[arg(long)]
+    tui: bool,
+    /// JSON output (single run: one pretty object; watch: NDJSON lines)
+    #[arg(long)]
+    json: bool,
+    /// Verbose: per-probe RTTs, cache stats, error details
+    #[arg(short, long)]
+    verbose: bool,
+    /// Skip the bandwidth (speed) test
+    #[arg(long)]
+    no_speed: bool,
+    /// Speed test download size in bytes
+    #[arg(long, default_value = "7500000")]
+    speed_bytes: u64,
+    /// Per-check timeout (e.g. 5s)
+    #[arg(long, default_value = "5s")]
+    timeout: String,
+    /// TCP probe port
+    #[arg(long, default_value = "443")]
+    tcp_port: u16,
+    /// Run N full diagnostics and print timing statistics
+    #[arg(long)]
+    bench: Option<u32>,
 }
 
-#[derive(Deserialize)]
-struct TogglePauseRequest {
-    #[allow(dead_code)]
-    pause: bool,
+fn fail(msg: &str) -> ! {
+    eprintln!("Error: {msg}");
+    exit(1);
 }
 
-async fn get_metrics(State(state): State<AppState>) -> Json<WebMetrics> {
-    let metrics = state.metrics.read().await;
-    Json((*metrics).clone())
-}
-
-async fn set_target(
-    State(state): State<AppState>,
-    Json(req): Json<SetTargetRequest>,
-) -> StatusCode {
-    let target = match req.target.parse::<IpAddr>() {
-        Ok(ip) => ip,
-        Err(_) => return StatusCode::BAD_REQUEST,
-    };
-
-    // Update target by storing it in metrics
-    let mut metrics = state.metrics.write().await;
-    metrics.target = req.target;
-
-    // Run a quick probe to update latency
-    match state.engine.probe_latency(target).await {
-        Ok(rtt) => {
-            metrics.latency_ms = rtt.as_secs_f64() * 1000.0;
-            metrics.issue_detected = false;
-            metrics.issue_summary.clear();
-        }
-        Err(e) => {
-            metrics.issue_detected = true;
-            metrics.issue_summary = e.to_string();
-        }
-    }
-
-    StatusCode::OK
-}
-
-async fn toggle_pause(
-    State(state): State<AppState>,
-    Json(req): Json<TogglePauseRequest>,
-) -> StatusCode {
-    let mut metrics = state.metrics.write().await;
-    metrics.issue_detected = req.pause;
-    if req.pause {
-        metrics.issue_summary = "Paused by user".to_string();
-    }
-    StatusCode::OK
-}
-
-// Background task that periodically updates metrics
-async fn diagnostics_loop(metrics: Arc<RwLock<WebMetrics>>, engine: DiagnosticEngine) {
-    let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
-    loop {
-        interval.tick().await;
-        let target = {
-            let m = metrics.read().await;
-            m.target.clone()
-        };
-
-        if let Ok(ip) = target.parse::<IpAddr>() {
-            match engine.probe_latency(ip).await {
-                Ok(rtt) => {
-                    let mut m = metrics.write().await;
-                    m.latency_ms = rtt.as_secs_f64() * 1000.0;
-                    m.issue_detected = false;
-                    m.issue_summary.clear();
-                }
-                Err(e) => {
-                    let mut m = metrics.write().await;
-                    m.issue_detected = true;
-                    m.issue_summary = e.to_string();
-                }
-            }
-        }
-    }
+fn req_dur(raw: &str, flag: &str) -> Duration {
+    parse_duration(raw).unwrap_or_else(|| fail(&format!("invalid {flag} '{raw}' (try 5s, 500ms, 1m, 90)")))
 }
 
 #[tokio::main]
 async fn main() {
-    let args: Vec<String> = env::args().collect();
-    let web_mode = args.iter().any(|a| a == "--web");
+    let cli = Cli::parse();
 
-    if web_mode {
-        let port = args
-            .iter()
-            .position(|a| a == "--port")
-            .and_then(|i| args.get(i + 1))
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(8080);
+    let interval = req_dur(&cli.interval, "--interval");
+    let duration = req_dur(&cli.duration, "--duration");
+    let timeout = req_dur(&cli.timeout, "--timeout");
+    if cli.count == 0 {
+        fail("--count must be >= 1");
+    }
 
-        let target: IpAddr = "8.8.8.8".parse().unwrap();
-        let engine = DiagnosticEngine::new(std::time::Duration::from_secs(5));
+    let cfg = EngineConfig {
+        target: cli.target.clone(),
+        count: cli.count,
+        timeout,
+        tcp_port: cli.tcp_port,
+        speed: !cli.no_speed,
+        speed_bytes_down: cli.speed_bytes,
+        speed_bytes_up: 512 * 1024,
+        dns_ttl: Duration::from_secs(60),
+    };
 
-        let initial_metrics = WebMetrics {
-            latency_ms: 0.0,
-            target: target.to_string(),
-            issue_detected: false,
-            issue_summary: String::new(),
+    // ---- benchmark mode ----
+    if let Some(n) = cli.bench {
+        network_tool::bench::run(cfg, n).await;
+        exit(0);
+    }
+
+    // ---- web dashboard ----
+    if cli.web {
+        let addr = format!("0.0.0.0:{}", cli.port);
+        let listener = match tokio::net::TcpListener::bind(&addr).await {
+            Ok(l) => l,
+            Err(e) => fail(&format!("cannot bind {addr}: {e}")),
         };
+        if let Err(e) = network_tool::web::serve(listener, cfg, interval).await {
+            fail(&format!("web server: {e}"));
+        }
+        exit(0);
+    }
 
-        let state = AppState {
-            metrics: Arc::new(RwLock::new(initial_metrics)),
-            engine: engine.clone(),
-        };
+    // ---- TUI ----
+    if cli.tui {
+        if let Err(e) = network_tool::tui::run(cfg, interval).await {
+            fail(&format!("tui: {e}"));
+        }
+        exit(0);
+    }
 
-        // Start background diagnostics loop
-        let loop_metrics = state.metrics.clone();
-        let loop_engine = state.engine.clone();
-        tokio::spawn(async move {
-            diagnostics_loop(loop_metrics, loop_engine).await;
-        });
+    // ---- CLI: single run or watch ----
+    let engine = network_tool::engine::Engine::new(cfg.clone());
+    let watch = cli.watch || !duration.is_zero();
 
-        let address = SocketAddr::from(([0, 0, 0, 0], port));
-        println!("Web dashboard starting on {}", address);
-        println!("Open http://localhost:{} in your browser", port);
+    if !cli.json {
+        println!("=== Network Diagnostic Tool v{} (Rust) ===", env!("CARGO_PKG_VERSION"));
+        println!(
+            "Target: {}   Probes: {}   Timeout: {:?}   Speed test: {}",
+            cli.target,
+            cli.count,
+            cfg.timeout,
+            if cli.no_speed { "off" } else { "on" }
+        );
+        println!(
+            "Platform: {}/{}   Mode: {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            if watch {
+                format!("watch every {interval:?}")
+            } else {
+                "single run".into()
+            }
+        );
+        println!();
+    }
 
-        let app = Router::new()
-            .route("/api/metrics", get(get_metrics))
-            .route("/api/set-target", post(set_target))
-            .route("/api/toggle-pause", post(toggle_pause))
-            .with_state(state);
-
-        let listener = tokio::net::TcpListener::bind(&address).await.unwrap();
-        axum::serve(listener, app).await.unwrap();
-    } else {
-        // CLI mode
-        let target = if args.len() > 1 {
-            args[1]
-                .parse::<IpAddr>()
-                .unwrap_or_else(|_| {
-                    eprintln!("Usage: network_diagnostic_engine <IP_ADDRESS> [--web]");
-                    std::process::exit(1);
-                })
+    if !watch {
+        let r = engine.run().await;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&r).unwrap_or_else(|_| "{}".into()));
         } else {
-            "8.8.8.8".parse().unwrap()
-        };
+            print_report(&r, 1, cli.verbose);
+        }
+        exit(if r.issue_detected { 2 } else { 0 });
+    }
 
-        let engine = DiagnosticEngine::new(std::time::Duration::from_secs(5));
-        println!("Pinging {} with 5 second timeout...", target);
-        match engine.probe_latency(target).await {
-            Ok(rtt) => println!("Success! RTT: {:?}", rtt),
-            Err(e) => eprintln!("Ping failed: {}", e),
+    // watch loop
+    let start = Instant::now();
+    let mut run_count = 0u64;
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ctrlc = std::pin::pin!(tokio::signal::ctrl_c());
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = &mut ctrlc => {
+                if !cli.json { println!("\nInterrupted — shutting down."); }
+                break;
+            }
+        }
+        if !duration.is_zero() && start.elapsed() >= duration {
+            if !cli.json {
+                println!("\nDuration {:?} reached — exiting.", duration);
+            }
+            break;
+        }
+        run_count += 1;
+        let r = engine.run().await;
+        if cli.json {
+            // NDJSON: one compact object per line
+            println!("{}", serde_json::to_string(&r).unwrap_or_else(|_| "{}".into()));
+        } else {
+            print_report(&r, run_count, cli.verbose);
         }
     }
+    exit(0);
+}
+
+fn print_report(r: &Report, run: u64, verbose: bool) {
+    println!("--- Run #{run} ({}) ---", r.timestamp);
+
+    let p = &r.ping;
+    if p.received > 0 {
+        println!(
+            "[PING ] {}/{} probes, {:.1}% loss | min {:.1} / avg {:.1} / max {:.1} ms | jitter {:.1} ms ({})",
+            p.received, p.transmitted, p.loss_pct, p.min_ms, p.avg_ms, p.max_ms, p.jitter_ms, p.method
+        );
+    } else {
+        println!(
+            "[PING ] {}/{} probes, {:.0}% loss — no response ({})",
+            p.received, p.transmitted, p.loss_pct, p.method
+        );
+    }
+    if verbose && !p.rtts_ms.is_empty() {
+        println!("        rtts: {:?} ms", p.rtts_ms);
+    }
+
+    let d = &r.dns;
+    if d.ok {
+        println!(
+            "[DNS  ] {} in {:.1} ms{} -> {}",
+            r.host,
+            d.elapsed_ms,
+            if d.cached { " (cached)" } else { "" },
+            d.ips.join(", ")
+        );
+    } else {
+        println!("[DNS  ] FAIL after {:.1} ms: {}", d.elapsed_ms, d.error.as_deref().unwrap_or("-"));
+    }
+
+    let t = &r.tcp;
+    if t.ok {
+        println!("[TCP  ] :{} OK in {:.1} ms", t.port, t.elapsed_ms);
+    } else {
+        println!("[TCP  ] :{} FAIL: {}", t.port, t.error.as_deref().unwrap_or("-"));
+    }
+
+    let h = &r.http;
+    if h.ok {
+        println!("[HTTP ] {} {} — TTFB {:.1} ms ({})", h.status, h.status_text, h.ttfb_ms, h.url);
+    } else {
+        println!("[HTTP ] FAIL: {} ({})", h.error.as_deref().unwrap_or("-"), h.url);
+    }
+
+    let s = &r.speed;
+    if s.skipped {
+        println!("[SPEED] skipped");
+    } else if s.error.is_some() && s.download_mbps == 0.0 && s.upload_mbps == 0.0 {
+        println!("[SPEED] FAIL: {}", s.error.as_deref().unwrap_or("-"));
+    } else {
+        println!(
+            "[SPEED] down {:.2} Mbps / up {:.2} Mbps{}",
+            s.download_mbps,
+            s.upload_mbps,
+            s.error.as_ref().map(|e| format!(" (partial: {e})")).unwrap_or_default()
+        );
+    }
+
+    if r.issue_detected {
+        println!("[CHECK] {} issue(s): {}", r.issues.len(), r.issue_summary);
+        if verbose {
+            for i in &r.issues {
+                println!("        [{}] {}", i.level.to_uppercase(), i.message);
+            }
+        }
+    } else {
+        println!("[CHECK] no issues detected");
+    }
+    println!("        total {:.2} s wall (checks ran in parallel)", r.run_ms / 1000.0);
+    println!();
 }

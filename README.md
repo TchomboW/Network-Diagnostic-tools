@@ -1,128 +1,182 @@
-# Network Diagnostics Tool Suite
+# Network Diagnostic Tools
 
-A cross-platform network diagnostic tool suite that performs real ICMP ping, DNS resolution measurement, TCP/443 connectivity testing, and HTTPS request verification with TLS inspection and speed tests. The suite is available in three implementations: a lightweight Python CLI, a production-grade Go CLI, and a high-performance Rust engine. All three versions now include a built-in **Self-Hosted Web Dashboard**.
+Cross-platform network diagnostics: **real ICMP ping** (loss + jitter), DNS resolution with TTL cache, TCP connectivity, HTTP time-to-first-byte, and Cloudflare-backed speed tests — with a CLI, an interactive **TUI**, and a **self-contained web dashboard**.
 
-## Installation & Build
+Three implementations live here:
 
-### Python (No Build Required)
-The Python version uses 100% standard library modules (no external dependencies).
-```bash
-git clone https://github.com/TchomboW/Network-Diagnostic-tools.git
-cd Network-Diagnostic-tools
-# Ready to use (Python 3.6+)
+| | Status | Notes |
+|---|---|---|
+| **Rust engine** (`rust_engine/`) | ✅ **flagship, v0.2.0** | Fast, fully parallel, single static binary, TUI + web dashboard + JSON + benchmark mode |
+| Go (`cmd/`, `pkg/`) | 🟡 legacy | Original implementation; checks run sequentially, ping falls back to UDP probes without root |
+| Python (`network-diagnostic.py`) | 🟡 minimal | Stdlib-only quick checker |
+
+## Download — Windows 11 (no installation)
+
+Single static `.exe`. Download, double-click (or run in Terminal). No runtime, no installer, no DLLs — the C runtime is linked in.
+
+| Platform | Architecture | Download |
+|---|---|---|
+| **Windows** | x86_64 | [network_tool-windows-amd64.zip](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest) |
+| macOS | Apple Silicon | [network_tool-darwin-arm64.zip](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest) |
+| macOS | Intel | [network_tool-darwin-amd64.zip](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest) |
+| Linux | x86_64 | [network_tool-linux-amd64.tar.gz](https://github.com/TchomboW/Network-Diagnostic-tools/releases/latest) |
+
+> **ICMP note:** true raw-socket ICMP needs elevation on Windows/Linux (run the terminal *as Administrator*, or grant `CAP_NET_RAW` on Linux). Without it the tool still works and reports latency via a **TCP handshake fallback, explicitly labeled `tcp-fallback`** — a real round trip, unlike the old UDP-probe numbers which measured local syscalls (~0 ms). macOS works unprivileged.
+
+```powershell
+# Windows: one-shot check, then watch mode
+.\network_tool.exe -t example.com
+.\network_tool.exe --watch -i 10s
+.\network_tool.exe --tui          # interactive dashboard
+.\network_tool.exe --web          # http://localhost:8080
 ```
 
-### Go
-Requires Go 1.21+. Runs natively on Linux, macOS, and Windows (WSL).
-```bash
-cd Network-Diagnostic-tools
-make build
-# Binary is at: ./bin/network_tool
+## Usage (Rust engine)
+
+```
+network_tool [OPTIONS]
+
+Modes (pick one):
+  (default)            one diagnostic run, then exit
+  --watch              keep running every --interval (or --duration Ns then exit)
+  --tui                interactive terminal dashboard (q quit · p pause · r run now)
+  --web [--port P]     browser dashboard at http://localhost:P (default 8080)
+  --bench N            run N full diagnostics, print min/avg/p95/max timing table
+
+Checks:
+  -t, --target HOST    IP, hostname or URL          (default: 8.8.8.8)
+  -c, --count N        ping probes per run          (default: 4)
+      --interval D     watch interval, e.g. 10s     (default: 5s)
+  -d, --duration D     stop watch after D           (default: 0 = infinite)
+      --timeout D      per-check timeout            (default: 5s)
+      --tcp-port N     TCP probe port               (default: 443)
+      --no-speed       skip the bandwidth test
+      --speed-bytes N  speed-test download size     (default: 7500000)
+
+Output:
+      --json           JSON report (single: pretty object; watch: NDJSON lines)
+  -v, --verbose        per-probe RTTs, cache stats, issue details
+  -h, --version        help / version
 ```
 
-### Rust
-Requires Cargo (Rust toolchain). Highly optimized release builds.
-```bash
-cd Network-Diagnostic-tools/rust_engine
-cargo build --release
-# Binary is at: ./target/release/network_diagnostic_engine
+**Exit codes:** `0` clean · `2` issues detected (single run) · `1` usage error — script- and health-check-friendly.
+
+### Example
+
+```
+$ network_tool -t cloudflare.com
+--- Run #1 (2026-12-08T07:24:00Z) ---
+[PING ] 4/4 probes, 0.0% loss | min 6.9 / avg 67.8 / max 127.5 ms | jitter 55.0 ms (icmp)
+[DNS  ] cloudflare.com in 22.4 ms -> 104.16.132.229, 104.16.133.229
+[TCP  ] :443 OK in 30.3 ms
+[HTTP ] 200 OK — TTFB 930.1 ms (https://cloudflare.com)
+[SPEED] down 9.91 Mbps / up 20.73 Mbps
+[CHECK] 1 issue(s): jitter 55ms exceeds 50ms
+        total 6.26 s wall (checks ran in parallel)
 ```
 
-## Usage
+### Web dashboard API
 
-### 1. CLI Mode (Terminal Output)
+The Rust dashboard is **fully self-contained** (no CDN, works offline) and adds endpoints beyond the Go original:
 
-**Python:**
-```bash
-python network-diagnostic.py google.com --interval 5 --count 3
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/api/metrics` | GET | Flat metrics (Go-compatible schema) |
+| `/api/report` | GET | **New:** full structured report |
+| `/api/history?n=60` | GET | **New:** recent runs for charts |
+| `/api/set-target` | POST | Change target (`{"target":"…"}`), triggers immediate run |
+| `/api/toggle-pause` | POST | Pause/resume monitoring (optionally `{"pause":true/false}`) |
+
+## What the Rust rewrite improves
+
+| Area | Go original | Rust engine |
+|---|---|---|
+| Check execution | Sequential (ping → DNS → TCP → HTTP → speed) | **All parallel**; ping starts the moment DNS lands (cached afterwards) |
+| Ping without root | UDP "probe" — measures local syscalls, ~0 ms | Real ICMP where permitted; otherwise labeled **TCP-connect fallback** (real RTT) |
+| Jitter / loss | Not computed in CLI path | RFC 3550-style jitter + loss % on every run |
+| DNS | Resolved every time | **TTL cache** (60 s) with hit/miss stats |
+| Speed test | Blocks until done, no deadline | Streamed counting + hard deadline — a stalled link can't hang a run |
+| TUI | Promised in README, never shipped | **Shipped** (ratatui): live panels, sparklines, event log, pause/run-now |
+| Web UI | htmx + Chart.js from CDN | **Zero dependencies**, offline-capable, plus report/history APIs |
+| Machine-readable output | None | `--json` (pretty or NDJSON) + exit codes |
+| Benchmarking | None | `--bench N` with min/avg/p95/max table |
+| Binary (Windows) | ~13.8 MB | **~5.7 MB static**, zero DLL dependencies |
+| CPU time (measured) | 5.96 s per 60 s window | **3.36 s per 60 s window (−44 %)** |
+
+### Measured benchmark — 2026-12-08, M2 Max, target 8.8.8.8
+
+60-second monitoring windows, same target, both binaries back-to-back (speed test included — it dominates wall time on both):
+
+```
+Go original : 24 full runs / 60.7 s   (user 1.38 s + sys 4.58 s CPU)
+Rust engine : 24 full runs / 62.2 s   (user 0.86 s + sys 2.51 s CPU)  → −44 % CPU
 ```
 
-**Go:**
-```bash
-./bin/network_tool --target google.com
-```
+Internal `--bench 5` breakdown (ms): ping avg 26–58, DNS 0 (cached), TCP 9–16, HTTP TTFB 17–96 — all concurrent; total run time is bounded by the Cloudflare speed test, as designed.
 
-**Rust:**
-```bash
-./target/release/network_diagnostic_engine 8.8.8.8
-```
+## Build from source
 
-### 2. Web Dashboard Mode (Recommended)
-Start a local self-hosted web dashboard to monitor network metrics in real-time with interactive charts. This feature is available in **all three** languages.
+### Rust (flagship)
 
 ```bash
-# Using Python
-python network-diagnostic.py --web google.com
+cd rust_engine
+cargo build --release            # native → target/release/network_tool
+cargo test                       # 35 tests, loopback-only (no internet needed)
+cargo clippy --all-targets       # must be warning-free
 
-# Using Go
-./bin/network_tool --web --target google.com
-
-# Using Rust
-./target/release/network_diagnostic_engine --web google.com
+# Portable Windows .exe from macOS/Linux (needs: brew/apt mingw-w64 + rustup target add x86_64-pc-windows-gnu)
+make -f Makefile rust-windows    # or: cargo build --release --target x86_64-pc-windows-gnu
+# .cargo/config.toml links a static CRT → the .exe has zero external dependencies
 ```
 
-This will start a background diagnostic loop and launch a local HTTP server (default port: `8080`). Simply open your browser to `http://localhost:8080` to view the live dashboard. No external cloud hosting is required; all data remains on your local machine.
+### Go (legacy)
 
-**Custom Port:**
 ```bash
-# Change the dashboard port to 9090
-python network-diagnostic.py --web --port 9090 google.com
-./bin/network_tool --web --port 9090 --target google.com
-./target/release/network_diagnostic_engine --web --port 9090 google.com
+make build          # → ./bin/network_tool
+go test ./...
 ```
 
-## Features
+### Python
 
-| Feature | Python | Go | Rust |
-| :--- | :---: | :---: | :---: |
-| Real ICMP Echo Requests (RFC 792) | ✅ | ✅ | ✅ |
-| DNS Resolution Timing | ✅ | ✅ | ✅ |
-| TCP/443 Connectivity Testing | ✅ | ✅ | ✅ |
-| HTTPS Request & TLS Inspection | ✅ | ✅ | ✅ |
-| **Real-time Web Dashboard** | ✅ | ✅ | ✅ |
-| Zero External Dependencies | ✅ | ✅ | ✅ |
+```bash
+python3 network-diagnostic.py google.com --interval 5 --count 3
+```
 
 ## Architecture
 
-The tool suite follows a modular architecture with clear separation of concerns:
-
 ```
 Network-Diagnostic-tools/
-├── network-diagnostic.py      # Python CLI (with stdlib Web Dashboard)
-├── cmd/                       # Go command-line interface
-│   ├── main.go                # Main entry point: CLI + Web routing
-│   └── web/                   # Embedded dashboard static assets
-│       ├── static/            # CSS, JS (htmx, Chart.js)
-│       └── templates/         # HTML templates
-├── pkg/                       # Go packages
-│   ├── icmp/                  # ICMP ping implementation
-│   ├── dns/                   # DNS resolution testing
-│   ├── http/                  # HTTP request testing
-│   └── speed/                 # Speed testing
-├── rust_engine/               # High-performance Rust engine
-│   ├── Cargo.toml             # Rust dependencies
-│   └── src/                   # Rust binary logic (CLI & Web)
-└── docs/                      # Documentation
+├── rust_engine/               # ★ Rust engine v0.2.0 (see rust_engine/README.md)
+│   ├── src/
+│   │   ├── main.rs            # CLI: clap flags, modes, exit codes
+│   │   ├── engine.rs          # parallel orchestration (JoinSet-style futures)
+│   │   ├── icmp.rs            # raw ICMP + labeled TCP fallback + jitter/loss stats
+│   │   ├── dns.rs             # resolver with TTL cache
+│   │   ├── tcp.rs  http.rs  speed.rs
+│   │   ├── issues.rs          # threshold-based issue detection
+│   │   ├── report.rs          # JSON schema (Go-compatible flat metrics + full report)
+│   │   ├── tui.rs             # ratatui dashboard
+│   │   ├── web.rs             # axum API + embedded UI
+│   │   ├── bench.rs           # timing benchmark mode
+│   │   └── config.rs          # target normalization, duration parsing
+│   ├── web_ui/                # self-contained HTML/CSS/JS (compiled into the binary)
+│   └── tests/integration.rs   # end-to-end loopback tests
+├── cmd/ pkg/ network/ utils/  # Go implementation (legacy)
+├── network-diagnostic.py      # Python implementation (minimal)
+├── web/                       # Go dashboard assets
+└── docs/                      # API reference + planning docs
 ```
 
 ## Testing
 
-**Python:**
 ```bash
-python3 -c "import py_compile; py_compile.compile('network-diagnostic.py', doraise=True)"
+cd rust_engine && cargo test && cargo clippy --all-targets   # Rust: 35 tests + lint gate
+go test ./...                                                  # Go
+cargo test -- --ignored                                        # Rust live-internet test (optional)
 ```
 
-**Go:**
-```bash
-go vet ./...
-go test ./...
-```
-
-**Rust:**
-```bash
-cd rust_engine && cargo test
-```
+All Rust unit/integration tests run against loopback only — CI and offline machines pass without internet.
 
 ## License
 
-Apache License 2.0. See `LICENSE` for details.
+MIT — see [LICENSE](LICENSE).

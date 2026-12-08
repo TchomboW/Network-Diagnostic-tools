@@ -1,12 +1,34 @@
 [package]
-name = "network_diagnostic_engine"
+name = "network_tool"
 version = "0.2.0"
 edition = "2021"
+description = "Fast, portable network diagnostic tool: ICMP ping with loss/jitter, DNS with cache, TCP, HTTP TTFB, speed test, TUI and web dashboard. Single static binary, no installation."
+license = "MIT"
+repository = "https://github.com/TchomboW/Network-Diagnostic-tools"
+
+[[bin]]
+name = "network_tool"
+path = "src/main.rs"
+
+[lib]
+name = "network_tool"
+path = "src/lib.rs"
 
 [dependencies]
-thiserror = "1.0"
-tokio = { version = "1.35", features = ["full"] }
-ping = { version = "0.10", features = ["tokio"] }
+tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "net", "io-util"] }
+clap = { version = "4", features = ["derive"] }
 axum = { version = "0.7", features = ["macros"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "gzip", "stream", "json"] }
+ratatui = "0.29"
+ping = { version = "0.10", features = ["tokio"] }
+futures-util = "0.3"
+bytes = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
