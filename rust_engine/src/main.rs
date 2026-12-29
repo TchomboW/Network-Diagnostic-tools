@@ -53,6 +53,9 @@ struct Cli {
     /// Skip the bandwidth (speed) test
     #[arg(long)]
     no_speed: bool,
+    /// How often the TUI repeats the speed test (e.g. 1m, 5m)
+    #[arg(long, default_value = "5m")]
+    speed_interval: String,
     /// Speed test download size in bytes
     #[arg(long, default_value = "7500000")]
     speed_bytes: u64,
@@ -83,6 +86,7 @@ async fn main() {
     let interval = req_dur(&cli.interval, "--interval");
     let duration = req_dur(&cli.duration, "--duration");
     let timeout = req_dur(&cli.timeout, "--timeout");
+    let speed_interval = req_dur(&cli.speed_interval, "--speed-interval");
     if cli.count == 0 {
         fail("--count must be >= 1");
     }
@@ -119,7 +123,7 @@ async fn main() {
 
     // ---- TUI ----
     if cli.tui {
-        if let Err(e) = network_tool::tui::run(cfg, interval).await {
+        if let Err(e) = network_tool::tui::run(cfg, interval, speed_interval).await {
             fail(&format!("tui: {e}"));
         }
         exit(0);

@@ -42,7 +42,7 @@ network_tool [OPTIONS]
 Modes (pick one):
   (default)            one diagnostic run, then exit
   --watch              keep running every --interval (or --duration Ns then exit)
-  --tui                interactive terminal dashboard (q quit · p pause · r run now)
+  --tui                interactive terminal dashboard (p pause · r run now · R restart · g report · q quit)
   --web [--port P]     browser dashboard at http://localhost:P (default 8080)
   --bench N            run N full diagnostics, print min/avg/p95/max timing table
 
@@ -54,6 +54,7 @@ Checks:
       --timeout D      per-check timeout            (default: 5s)
       --tcp-port N     TCP probe port               (default: 443)
       --no-speed       skip the bandwidth test
+      --speed-interval D  how often --tui repeats the speed test (default: 5m)
       --speed-bytes N  speed-test download size     (default: 7500000)
 
 Output:
