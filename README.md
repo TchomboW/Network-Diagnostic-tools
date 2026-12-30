@@ -25,8 +25,9 @@ The retired v0.1.0 Go original remains in git history and in the [v0.1.0 release
 - Failed speed tests are reported, and so is a failed Zscaler website test in `--tui`
 - For public IP targets the resolver is tested with a lookup of `example.com`; before, DNS was not tested at all
 - Rust: recommendations depend on the actual error, and are in the JSON as `advice`
+- Go: public IP targets are checked over `https`, and HTTP/2 is allowed. The default target `8.8.8.8` no longer fails its HTTP check
 
-Notes (`level: "info"` in the Rust JSON, `notes` in the Go JSON) do not affect the exit code.
+Notes (`level: "info"` in the Rust JSON, `notes` in the Go JSON) do not affect the exit code, so some checks that used to exit `2` now exit `0`.
 
 ## What's new in v0.3.1
 
@@ -144,6 +145,30 @@ network_tool --tui --speed-interval 1m     # speed test every minute
 | `a` | ask an AI about the results (`b` in the popup: ask in the browser instead) |
 | `q` | quit |
 | Tab / arrows + Enter, or mouse | use the buttons |
+
+#### Ask AI
+
+Press `a` once the first results are in. Example for a server with a closed port:
+
+> The host is reachable, but port 443 is actively refusing connections, most likely because no service is listening there or a firewall is rejecting it. Check the server's web service status and whether it is bound to port 443.
+
+- **Sent:** timings, loss, status codes, speed and the names of the findings, only when you press `a`. The target's name, address and URL and the raw error texts are left out.
+- **Service:** the free models of the [Kilo AI Gateway](https://kilo.ai/docs/gateway). They may log questions and use them to improve services, are limited per IP address, and can change or end at any time.
+- **No answer?** The popup shows the reason and the question. Press `b` to open it in Google AI Mode (the question is also copied), or paste it into any AI.
+- AI answers can be wrong. The built-in issues and recommendations work offline and do not use AI.
+
+#### How issues are judged
+
+| Finding | Rule (Rust engine) |
+|---|---|
+| Unreachable | error if ping, TCP and HTTP all get no answer; if only ping fails, a note |
+| Packet loss | error from 5 % with at least 2 lost pings, otherwise a warning |
+| Latency / jitter | warning above 200 ms / 50 ms |
+| DNS | error if it fails, warning above 500 ms |
+| TCP | error if the port does not open |
+| HTTP | error if it fails or answers 5xx; 4xx is a warning for an explicit URL, a note for a bare host |
+| Speed | warning if the test fails; in `--tui` also below 75 % of the baseline |
+| Zscaler website (`--tui`) | warning if it fails or takes over 2000 ms |
 
 ### Web dashboard API
 
