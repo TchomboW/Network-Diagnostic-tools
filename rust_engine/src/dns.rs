@@ -12,6 +12,8 @@ use tokio::sync::Mutex;
 #[derive(Clone)]
 struct Entry {
     ips: Vec<IpAddr>,
+    /// How long the real lookup took.
+    elapsed_ms: f64,
     expires: Instant,
 }
 
@@ -36,22 +38,41 @@ impl DnsCache {
         (self.hits.load(Ordering::Relaxed), self.misses.load(Ordering::Relaxed))
     }
 
-    async fn get(&self, host: &str) -> Option<Vec<IpAddr>> {
+    async fn get(&self, host: &str) -> Option<(Vec<IpAddr>, f64)> {
         let guard = self.inner.lock().await;
         let entry = guard.get(host)?;
         if Instant::now() < entry.expires {
-            Some(entry.ips.clone())
+            Some((entry.ips.clone(), entry.elapsed_ms))
         } else {
             None
         }
     }
 
-    async fn put(&self, host: &str, ips: Vec<IpAddr>) {
+    async fn put(&self, host: &str, ips: Vec<IpAddr>, elapsed_ms: f64) {
         let mut guard = self.inner.lock().await;
         guard.insert(
             host.to_string(),
-            Entry { ips, expires: Instant::now() + self.ttl },
+            Entry { ips, elapsed_ms, expires: Instant::now() + self.ttl },
         );
+    }
+}
+
+/// Name looked up to test the resolver when the target is an IP address.
+pub const TEST_NAME: &str = "example.com";
+
+/// Whether an IP target should also get a resolver test. Loopback and local
+/// addresses do not: an isolated LAN may have no DNS at all.
+pub fn wants_resolver_test(host: &str) -> bool {
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            !(ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified())
+        }
+        Ok(IpAddr::V6(ip)) => {
+            let first = ip.segments()[0];
+            let local = first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80;
+            !(ip.is_loopback() || ip.is_unspecified() || local)
+        }
+        Err(_) => false,
     }
 }
 
@@ -64,17 +85,19 @@ pub async fn resolve(host: &str, cache: &DnsCache, timeout: Duration) -> DnsRepo
             elapsed_ms: 0.0,
             ips: vec![host.to_string()],
             cached: true,
+            test_name: None,
             error: None,
         };
     }
 
-    if let Some(ips) = cache.get(host).await {
+    if let Some((ips, elapsed_ms)) = cache.get(host).await {
         cache.hits.fetch_add(1, Ordering::Relaxed);
         return DnsReport {
             ok: true,
-            elapsed_ms: 0.0,
+            elapsed_ms,
             ips: ips.iter().map(|i| i.to_string()).collect(),
             cached: true,
+            test_name: None,
             error: None,
         };
     }
@@ -100,15 +123,17 @@ pub async fn resolve(host: &str, cache: &DnsCache, timeout: Duration) -> DnsRepo
                     elapsed_ms,
                     ips: vec![],
                     cached: false,
+                    test_name: None,
                     error: Some("no addresses returned".into()),
                 };
             }
-            cache.put(host, uniq.clone()).await;
+            cache.put(host, uniq.clone(), elapsed_ms).await;
             DnsReport {
                 ok: true,
                 elapsed_ms,
                 ips: uniq.iter().map(|i| i.to_string()).collect(),
                 cached: false,
+                test_name: None,
                 error: None,
             }
         }
@@ -117,6 +142,7 @@ pub async fn resolve(host: &str, cache: &DnsCache, timeout: Duration) -> DnsRepo
             elapsed_ms: round2(start.elapsed().as_secs_f64() * 1000.0),
             ips: vec![],
             cached: false,
+            test_name: None,
             error: Some(e),
         },
         Ok(Err(_join)) => DnsReport {
@@ -124,6 +150,7 @@ pub async fn resolve(host: &str, cache: &DnsCache, timeout: Duration) -> DnsRepo
             elapsed_ms: round2(start.elapsed().as_secs_f64() * 1000.0),
             ips: vec![],
             cached: false,
+            test_name: None,
             error: Some("resolver task panicked".into()),
         },
         Err(_elapsed) => DnsReport {
@@ -131,6 +158,7 @@ pub async fn resolve(host: &str, cache: &DnsCache, timeout: Duration) -> DnsRepo
             elapsed_ms: round2(timeout.as_secs_f64() * 1000.0),
             ips: vec![],
             cached: false,
+            test_name: None,
             error: Some(format!("resolution timed out after {:?}", timeout)),
         },
     }
@@ -150,6 +178,16 @@ mod tests {
         assert_eq!(r.elapsed_ms, 0.0);
     }
 
+    #[test]
+    fn resolver_test_is_for_public_ip_targets_only() {
+        for host in ["8.8.8.8", "2606:4700::1111"] {
+            assert!(wants_resolver_test(host), "{host}");
+        }
+        for host in ["example.com", "127.0.0.1", "192.168.1.1", "10.0.0.1", "169.254.1.1", "::1", "fd00::1", "fe80::1"] {
+            assert!(!wants_resolver_test(host), "{host}");
+        }
+    }
+
     #[tokio::test]
     async fn localhost_resolves_and_caches() {
         let cache = DnsCache::new(Duration::from_secs(60));
@@ -160,6 +198,7 @@ mod tests {
         let r2 = resolve("localhost", &cache, t).await;
         assert!(r2.ok);
         assert!(r2.cached, "second lookup must hit the cache");
+        assert_eq!(r2.elapsed_ms, r1.elapsed_ms, "a slow lookup must stay visible");
         let (hits, misses) = cache.stats();
         assert_eq!(hits, 1);
         assert_eq!(misses, 1);

@@ -5,6 +5,7 @@
 //! stalled link can never hang a monitoring run, and independent error
 //! reporting per direction.
 
+use crate::http::describe;
 use crate::report::{round2, SpeedReport};
 use futures_util::StreamExt;
 use std::time::{Duration, Instant};
@@ -41,7 +42,8 @@ pub async fn run(
             let resp = client
                 .get(format!("{DOWN_URL}?bytes={bytes_down}"))
                 .send()
-                .await?;
+                .await?
+                .error_for_status()?;
             let mut stream = resp.bytes_stream();
             let mut total: u64 = 0;
             while let Some(chunk) = stream.next().await {
@@ -55,7 +57,7 @@ pub async fn run(
                 report.download_bytes = bytes;
                 report.download_mbps = round2(bytes as f64 * 8.0 / 1_000_000.0 / secs);
             }
-            Ok(Err(e)) => report.error = Some(format!("download: {e}")),
+            Ok(Err(e)) => report.error = Some(format!("download: {}", describe(&e))),
             Err(_) => report.error = Some(format!("download: exceeded {:?} deadline", deadline)),
         }
     }
@@ -70,7 +72,8 @@ pub async fn run(
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
                 .body(payload)
                 .send()
-                .await?;
+                .await?
+                .error_for_status()?;
             resp.bytes().await?;
             Ok::<(), reqwest::Error>(())
         };
@@ -81,7 +84,7 @@ pub async fn run(
                 report.upload_mbps = round2(bytes_up as f64 * 8.0 / 1_000_000.0 / secs);
             }
             Ok(Err(e)) => {
-                let msg = format!("upload: {e}");
+                let msg = format!("upload: {}", describe(&e));
                 report.error = Some(match report.error {
                     Some(prev) => format!("{prev}; {msg}"),
                     None => msg,

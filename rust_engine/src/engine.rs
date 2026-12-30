@@ -144,10 +144,16 @@ impl Engine {
             None
         };
 
+        // An IP target needs no lookup, so test the resolver with a known name.
+        let resolver_fut = dns::wants_resolver_test(&host).then(|| {
+            let cache = self.cache.clone();
+            tokio::spawn(async move { dns::resolve(dns::TEST_NAME, &cache, cfg.timeout).await })
+        });
+
         // …ping needs a resolved IP, so it starts as soon as DNS lands.
         // After the first run the DNS cache makes this instant, putting ping
         // fully in parallel with everything else.
-        let dns_rep = dns_fut.await.unwrap_or_else(|_| failed_dns(&host, "dns task panicked"));
+        let mut dns_rep = dns_fut.await.unwrap_or_else(|_| failed_dns(&host, "dns task panicked"));
         let ping_fut = {
             let host = host.clone();
             let ip = dns_rep.ips.iter().find_map(|s| s.parse().ok());
@@ -162,6 +168,11 @@ impl Engine {
                 }
             })
         };
+
+        if let Some(h) = resolver_fut {
+            let test = h.await.unwrap_or_else(|_| failed_dns(dns::TEST_NAME, "dns task panicked"));
+            dns_rep = DnsReport { ips: dns_rep.ips, test_name: Some(dns::TEST_NAME.into()), ..test };
+        }
 
         let ping_rep = ping_fut.await.unwrap_or_else(|_| empty_ping(cfg.count));
         let tcp_rep = tcp_fut.await.unwrap_or_else(|_| failed_tcp(cfg.tcp_port, "tcp task panicked"));
@@ -189,14 +200,14 @@ impl Engine {
             issues: Vec::new(),
         };
         report.issues = issues::detect(&report);
-        report.issue_detected = !report.issues.is_empty();
+        report.issue_detected = report.issues.iter().any(issues::is_problem);
         report.issue_summary = issues::summarize(&report.issues);
         report
     }
 }
 
 fn failed_dns(host: &str, why: &str) -> DnsReport {
-    DnsReport { ok: false, elapsed_ms: 0.0, ips: vec![], cached: false, error: Some(format!("{host}: {why}")) }
+    DnsReport { ok: false, elapsed_ms: 0.0, ips: vec![], cached: false, test_name: None, error: Some(format!("{host}: {why}")) }
 }
 fn empty_ping(count: u32) -> PingReport {
     PingReport { method: "none".into(), transmitted: count, received: 0, loss_pct: 100.0, min_ms: 0.0, avg_ms: 0.0, max_ms: 0.0, jitter_ms: 0.0, rtts_ms: vec![], error: Some("ping task panicked".into()) }

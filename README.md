@@ -12,6 +12,20 @@ This repo ships **three implementations**:
 
 The retired v0.1.0 Go original remains in git history and in the [v0.1.0 release](https://github.com/TchomboW/Network-Diagnostic-tools/releases/tag/v0.1.0).
 
+## Unreleased
+
+**More accurate issues and recommendations** (Rust and Go engines)
+
+- One cause gives one issue: a name that does not resolve no longer also reports ping, TCP and HTTP failures
+- A host that blocks ping but answers TCP or HTTP is a note, not "unreachable"
+- A 4xx answer from a bare host is a note, because the server works; for an explicit URL it is still an issue
+- A single lost ping is only a warning. `--tui` judges loss, latency and jitter over up to 60 live pings
+- Failed speed tests are reported, and so is a failed Zscaler website test in `--tui`
+- For public IP targets the resolver is tested with a lookup of `example.com`; before, DNS was not tested at all
+- Rust: recommendations depend on the actual error, and are in the JSON as `advice`
+
+Notes (`level: "info"` in the Rust JSON, `notes` in the Go JSON) do not affect the exit code.
+
 ## What's new in v0.3.1
 
 - **Smoother latency graph:** `--tui` now pings the target every second for the latency number and graph, instead of adding one averaged point per full check (every 5 seconds). The graph uses the full panel width, a missed reply shows as `×`, and it pauses during the speed test.
@@ -159,7 +173,7 @@ Flags: `-target -count -interval -duration -timeout -speed-timeout -once -json -
 
 Measured 2026-12-08 (M2 Max, example.com): full run **3.7 s** (speed-test dominated), `-no-speed` run **0.06 s** — vs the v0.1.0 Go original's sequential checks. On a target with slow HTTP/DNS the gap widens: the old engine paid the *sum* of every check, the new one only the *max*.
 
-Tests: `cd utils && go test -race ./...` (DNS cache suite, race-detector clean) + `go vet ./cmd/...`. CI (`.github/workflows/go.yml`) builds, vets, and race-tests both engines' entry points on push/PR.
+Tests: `go test -race ./cmd` (issue rules) + `cd utils && go test -race ./...` (DNS cache suite, race-detector clean) + `go vet ./cmd/...`. CI (`.github/workflows/go.yml`) builds, vets, and race-tests both engines' entry points on push/PR.
 
 ## Python minimal checker (`network-diagnostic.py`)
 

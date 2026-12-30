@@ -43,9 +43,10 @@ go-tui:
 	go build -o bin/ndt-tui -tags tui ./cmd/tui
 	@echo "Binary: bin/ndt-tui"
 
-## go-test: Go engine checks — vet + utils race suite + Python syntax gate
+## go-test: Go engine checks — vet + issue rules + utils race suite + Python syntax gate
 go-test:
 	go vet ./cmd/...
+	go test -race ./cmd
 	cd utils && go test -race ./...
 	python3 -m py_compile network-diagnostic.py
 

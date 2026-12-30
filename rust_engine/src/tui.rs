@@ -11,8 +11,9 @@
 
 use crate::{
     engine::{Engine, EngineConfig},
-    issues::{JITTER_WARN_MS, LATENCY_WARN_MS, LOSS_WARN_PCT},
-    report::{Issue, Report, SpeedReport},
+    icmp,
+    issues::{self, JITTER_WARN_MS, LATENCY_WARN_MS, LOSS_WARN_PCT},
+    report::{Issue, PingReport, Report, SpeedReport},
 };
 use ratatui::{
     crossterm::{
@@ -37,6 +38,10 @@ use tokio::sync::mpsc;
 
 const HISTORY_CAP: usize = 120;
 const LOG_CAP: usize = 100;
+/// Loss, latency and jitter are judged over this many live pings (one minute)...
+const PING_WINDOW: usize = 60;
+/// ...but not before there are this many.
+const PING_WINDOW_MIN: usize = 20;
 const ERROR_CAP: usize = 3;
 /// A speed below this fraction of the baseline is reported as an issue.
 const BASELINE_WARN_RATIO: f64 = 0.75;
@@ -59,7 +64,7 @@ enum Update {
     Checks(Box<Report>),
     SpeedStarted,
     Speed(SpeedReport),
-    /// `None` = unreachable, shown as N/A.
+    /// `None` = no answer.
     Zscaler(Option<f64>),
 }
 
@@ -86,7 +91,8 @@ struct TuiState {
     speed: Option<SpeedReport>,
     /// First successful speed test of the session (down, up) in Mbps.
     baseline: Option<(f64, f64)>,
-    zscaler_ms: Option<f64>,
+    /// `None` = not tested yet, `Some(None)` = no answer.
+    zscaler: Option<Option<f64>>,
     /// Live latency samples, oldest first; `None` = no reply.
     pings: VecDeque<Option<f64>>,
     errors: VecDeque<String>,
@@ -131,19 +137,25 @@ impl TuiState {
             Update::SpeedStarted => self.activity = Some(("SPEED TEST", Instant::now())),
             Update::Checks(r) => {
                 self.activity = None;
+                // Without an address everything else fails for the same
+                // reason; repeating it would push out older samples.
+                let no_address = !r.dns.ok && r.dns.test_name.is_none();
+                let no_reply = r.issues.iter().any(|i| i.code == "unreachable")
+                    .then(|| format!("no reply to {} probes", r.ping.transmitted));
                 for (name, e) in [
-                    ("ping", &r.ping.error),
                     ("dns", &r.dns.error),
+                    ("ping", &r.ping.error.clone().or(no_reply)),
                     ("tcp", &r.tcp.error),
                     ("http", &r.http.error),
                 ] {
-                    if let Some(e) = e {
+                    if let Some(e) = e.as_ref().filter(|_| name == "dns" || !no_address) {
                         self.error(format!("{name}: {e}"));
                     }
                 }
-                let outcome = if r.issue_detected { r.issue_summary.as_str() } else { "OK" };
-                self.log(format!("{} checked in {:.0} ms: {outcome}", r.host, r.run_ms));
+                let checked = format!("{} checked in {:.0} ms", r.host, r.run_ms);
                 self.latest = Some(*r);
+                let summary = issues::summarize(&self.check_issues());
+                self.log(format!("{checked}: {}", if summary.is_empty() { "OK" } else { &summary }));
             }
             Update::Speed(s) => {
                 self.activity = None;
@@ -165,7 +177,7 @@ impl TuiState {
                 }
                 self.speed = Some(s);
             }
-            Update::Zscaler(ms) => self.zscaler_ms = ms,
+            Update::Zscaler(ms) => self.zscaler = Some(ms),
         }
     }
 
@@ -179,41 +191,67 @@ impl TuiState {
         self.log("session restarted, measuring a new baseline");
     }
 
-    /// Engine issues plus the dashboard-only ones (baseline, Zscaler).
+    /// Ping statistics to show and judge: the last live pings once there are
+    /// enough of them, because the few pings of one check say little.
+    fn ping(&self) -> Option<PingReport> {
+        let check = &self.latest.as_ref()?.ping;
+        let window = self.pings.len().min(PING_WINDOW);
+        let recent = self.pings.iter().skip(self.pings.len() - window);
+        let rtts: Vec<Duration> =
+            recent.flatten().map(|ms| Duration::from_secs_f64(ms / 1000.0)).collect();
+        // The latest check knows best whether the target answers at all.
+        if window < PING_WINDOW_MIN || rtts.is_empty() || check.received == 0 {
+            return Some(check.clone());
+        }
+        Some(icmp::compute_stats(rtts, window as u32, &check.method, None))
+    }
+
+    /// Issues of the latest check, judged with the live ping statistics.
+    fn check_issues(&self) -> Vec<Issue> {
+        match (&self.latest, self.ping()) {
+            (Some(r), Some(ping)) => issues::detect(&Report { ping, ..r.clone() }),
+            _ => vec![],
+        }
+    }
+
+    /// Check issues plus the dashboard-only ones (speed, baseline, Zscaler).
     fn issues(&self) -> Vec<Issue> {
-        let mut v = self.latest.as_ref().map(|r| r.issues.clone()).unwrap_or_default();
-        let mut warn = |code: &str, message: String| {
-            v.push(Issue { level: "warning".into(), code: code.into(), message })
-        };
-        if let (Some(s), Some((down, up))) = (&self.speed, self.baseline) {
-            for (code, name, now, base) in [
-                ("slow_download", "download", s.download_mbps, down),
-                ("slow_upload", "upload", s.upload_mbps, up),
-            ] {
-                if now > 0.0 && now < base * BASELINE_WARN_RATIO {
-                    warn(code, format!("{name} {now:.1} Mbps is below baseline {base:.1} Mbps"));
+        let mut v = self.check_issues();
+        // Without DNS or any connection these fail too; that is not news.
+        let offline = v.iter().any(|i| i.code == "dns_failure" || i.code == "unreachable");
+        if let Some(s) = &self.speed {
+            if !offline {
+                v.extend(issues::speed_failure(s));
+            }
+            if let Some((down, up)) = self.baseline {
+                for (code, name, now, base) in [
+                    ("slow_download", "download", s.download_mbps, down),
+                    ("slow_upload", "upload", s.upload_mbps, up),
+                ] {
+                    if now > 0.0 && now < base * BASELINE_WARN_RATIO {
+                        v.push(issues::warn(
+                            code,
+                            format!("{name} {now:.1} Mbps is below baseline {base:.1} Mbps"),
+                            "Speed dropped well below baseline: check for other traffic, then press r.",
+                        ));
+                    }
                 }
             }
         }
-        if let Some(ms) = self.zscaler_ms.filter(|ms| *ms > ZSCALER_WARN_MS) {
-            warn("slow_zscaler", format!("Zscaler latency {ms:.0} ms"));
+        match self.zscaler {
+            Some(None) if !offline => v.push(issues::warn(
+                "zscaler_unreachable",
+                "www.zscaler.com did not answer".into(),
+                "Only the public Zscaler website was tested: if other sites work, a filter or proxy may block it.",
+            )),
+            Some(Some(ms)) if ms > ZSCALER_WARN_MS => v.push(issues::warn(
+                "slow_zscaler",
+                format!("www.zscaler.com took {ms:.0} ms"),
+                "Only the public Zscaler website was tested, not your tunnel: compare with HTTP TTFB before blaming Zscaler.",
+            )),
+            _ => {}
         }
         v
-    }
-}
-
-fn advice(code: &str) -> &'static str {
-    match code {
-        "unreachable" => "Target does not answer: check the cable/Wi-Fi, the router and the target itself.",
-        "packet_loss" => "Packets are being lost: check the cable or Wi-Fi signal, then ping your router.",
-        "high_latency" => "Latency is high: look for heavy traffic, a VPN or a distant target.",
-        "high_jitter" => "Latency is unstable: try a wired connection or pause large transfers.",
-        "dns_failure" | "slow_dns" => "DNS is failing or slow: try another resolver such as 1.1.1.1.",
-        "tcp_failure" => "The TCP port did not open: a firewall may block it, or the service is down.",
-        "http_failure" | "http_status" => "The web server is failing: check the URL and the service.",
-        "slow_download" | "slow_upload" => "Speed dropped well below baseline: check for other traffic, then press r.",
-        "slow_zscaler" => "Zscaler is slow: check VPN or proxy routes.",
-        _ => "Press r to re-run the checks and watch the event log.",
     }
 }
 
@@ -485,8 +523,7 @@ fn metrics(state: &TuiState, graph: usize) -> [(&'static str, Line<'static>); 10
     let (mut latency, mut jitter, mut loss) = (na(), na(), na());
     let (mut tcp, mut dns, mut http) = (na(), na(), na());
     let mut tcp_label = "TCP";
-    if let Some(r) = &state.latest {
-        let p = &r.ping;
+    if let (Some(r), Some(p)) = (&state.latest, state.ping()) {
         if p.received > 0 {
             // Newest live reply; the last full check until one arrives.
             let now = state.pings.back().copied().flatten().unwrap_or(p.avg_ms);
@@ -524,13 +561,18 @@ fn metrics(state: &TuiState, graph: usize) -> [(&'static str, Line<'static>); 10
         };
         dns = if r.dns.ok {
             let ip = r.dns.ips.first().cloned().unwrap_or_default();
+            let ip = r.dns.test_name.clone().unwrap_or(ip);
             let cached = if r.dns.cached { " (cached)" } else { "" };
             value(format!("{:.1} ms", r.dns.elapsed_ms), Color::Yellow, format!("{ip}{cached}"))
         } else {
             failed()
         };
         http = if r.http.ok {
-            let color = if r.http.status >= 400 { Color::Red } else { Color::Magenta };
+            let color = match r.http.status {
+                500.. => Color::Red,
+                400.. => Color::Yellow,
+                _ => Color::Magenta,
+            };
             value(format!("{:.1} ms", r.http.ttfb_ms), color, format!("{} {}", r.http.status, r.http.status_text))
         } else {
             failed()
@@ -550,9 +592,13 @@ fn metrics(state: &TuiState, graph: usize) -> [(&'static str, Line<'static>); 10
     };
     let download = speed(|s| s.download_mbps, state.baseline.map(|b| b.0), Color::Cyan);
     let upload = speed(|s| s.upload_mbps, state.baseline.map(|b| b.1), Color::Green);
-    let zscaler = state.zscaler_ms.map_or_else(na, |ms| {
-        value(format!("{ms:.0} ms"), color_for(ms, ZSCALER_WARN_MS), bar(ms, ZSCALER_WARN_MS))
-    });
+    let zscaler = match state.zscaler {
+        None => na(),
+        Some(None) => failed(),
+        Some(Some(ms)) => {
+            value(format!("{ms:.0} ms"), color_for(ms, ZSCALER_WARN_MS), bar(ms, ZSCALER_WARN_MS))
+        }
+    };
     let baseline = state.baseline.map_or_else(na, |(down, up)| {
         Line::from(format!("DL {down:.1} / UL {up:.1} Mbps").cyan())
     });
@@ -702,9 +748,13 @@ fn draw_findings(f: &mut Frame, issues_area: Rect, advice_area: Rect, state: &Tu
     } else {
         let mut seen = Vec::new();
         for i in &issues {
-            let color = if i.level == "error" { Color::Red } else { Color::Yellow };
+            let color = match i.level.as_str() {
+                "error" => Color::Red,
+                "info" => Color::Cyan,
+                _ => Color::Yellow,
+            };
             found.push(Line::from(i.message.clone().fg(color)));
-            let tip = advice(&i.code);
+            let tip = i.advice.as_str();
             if !seen.contains(&tip) {
                 seen.push(tip);
                 todo.push(Line::from(format!("- {tip}").yellow()));
@@ -764,7 +814,7 @@ mod tests {
                 method: "icmp".into(), transmitted: 4, received: 4, loss_pct: 0.0,
                 min_ms: 10.0, avg_ms: 12.0, max_ms: 15.0, jitter_ms: 1.0, rtts_ms: vec![], error: None,
             },
-            dns: DnsReport { ok: true, elapsed_ms: 5.0, ips: vec!["192.0.2.1".into()], cached: false, error: None },
+            dns: DnsReport { ok: true, elapsed_ms: 5.0, ips: vec!["192.0.2.1".into()], cached: false, test_name: None, error: None },
             tcp: TcpReport { ok: true, port: 443, elapsed_ms: 10.0, error: None },
             http: HttpReport {
                 ok: true, url: "https://example.com".into(), status: 200, status_text: "OK".into(),
@@ -897,5 +947,55 @@ mod tests {
             let screen = render(&s, w, h);
             assert!(screen.contains("80.0 ms") && screen.contains("▂×█"), "{screen}");
         }
+    }
+
+    #[test]
+    fn loss_and_jitter_are_judged_over_many_live_pings() {
+        let mut s = state();
+        let mut r = report();
+        r.ping.received = 3;
+        r.ping.loss_pct = 25.0;
+        s.apply(Update::Checks(Box::new(r)));
+        assert_eq!(s.issues()[0].code, "packet_loss");
+
+        for _ in 0..PING_WINDOW_MIN {
+            s.apply(Update::Ping(Some(10.0)));
+        }
+        assert!(s.issues().is_empty(), "live pings show no loss: {:?}", s.issues());
+
+        for _ in 0..5 {
+            s.apply(Update::Ping(None));
+        }
+        assert_eq!(s.issues()[0].level, "error");
+        assert!(render(&s, 140, 50).contains("20/25 replies"));
+
+        // Old samples leave the window.
+        for _ in 0..PING_WINDOW {
+            s.apply(Update::Ping(Some(10.0)));
+        }
+        assert!(s.issues().is_empty());
+    }
+
+    #[test]
+    fn failed_speed_and_zscaler_tests_are_issues() {
+        let mut s = state();
+        s.apply(Update::Checks(Box::new(report())));
+        s.apply(Update::Speed(SpeedReport { error: Some("download: x".into()), ..speed(0.0, 0.0) }));
+        s.apply(Update::Zscaler(None));
+        let codes: Vec<String> = s.issues().into_iter().map(|i| i.code).collect();
+        assert_eq!(codes, ["speed_failure", "zscaler_unreachable"]);
+        assert!(!render(&s, 140, 50).contains("looks stable"));
+    }
+
+    #[test]
+    fn dns_failure_takes_one_error_sample() {
+        let mut s = state();
+        let mut r = report();
+        r.dns.ok = false;
+        r.dns.error = Some("no such host".into());
+        r.tcp.error = Some("no such host".into());
+        r.http.error = Some("no such host".into());
+        s.apply(Update::Checks(Box::new(r)));
+        assert_eq!(s.errors.len(), 1);
     }
 }
