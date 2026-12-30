@@ -90,10 +90,11 @@ impl Engine {
     }
 
     /// Speed test only, regardless of `cfg.speed`. Lets callers keep it apart
-    /// from the latency checks, which it would otherwise disturb.
-    pub async fn run_speed(&self) -> SpeedReport {
+    /// from the latency checks, which it would otherwise disturb. `deadline`
+    /// applies to each direction.
+    pub async fn run_speed(&self, deadline: Duration) -> SpeedReport {
         let c = &self.cfg;
-        speed::run(&self.client, c.speed_bytes_down, c.speed_bytes_up, c.speed_deadline()).await
+        speed::run(&self.client, c.speed_bytes_down, c.speed_bytes_up, deadline).await
     }
 
     /// Single HTTP check of an arbitrary URL with the configured timeout.

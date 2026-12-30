@@ -43,6 +43,9 @@ const BASELINE_WARN_RATIO: f64 = 0.75;
 const ZSCALER_URL: &str = "https://www.zscaler.com/";
 const ZSCALER_WARN_MS: f64 = 2000.0;
 const ZSCALER_INTERVAL: Duration = Duration::from_secs(60);
+/// Per direction. Checks wait for the speed test, so a stalled one must give
+/// up quickly or the dashboard looks frozen.
+const SPEED_DEADLINE: Duration = Duration::from_secs(10);
 /// Below this height the metric grid collapses to one line per row.
 const FULL_HEIGHT: u16 = 37;
 
@@ -83,7 +86,7 @@ struct TuiState {
     avg_history: VecDeque<f64>,
     errors: VecDeque<String>,
     logs: VecDeque<String>,
-    activity: Option<&'static str>,
+    activity: Option<(&'static str, Instant)>,
     paused: bool,
     focus: usize,
     show_report: bool,
@@ -118,8 +121,8 @@ impl TuiState {
 
     fn apply(&mut self, u: Update) {
         match u {
-            Update::ChecksStarted => self.activity = Some("CHECKING"),
-            Update::SpeedStarted => self.activity = Some("SPEED TEST"),
+            Update::ChecksStarted => self.activity = Some(("CHECKING", Instant::now())),
+            Update::SpeedStarted => self.activity = Some(("SPEED TEST", Instant::now())),
             Update::Checks(r) => {
                 self.activity = None;
                 for (name, e) in [
@@ -318,7 +321,7 @@ async fn produce(
         }
         if schedule.speed_enabled && (forced || due(last_speed, schedule.speed_interval)) {
             let _ = tx.send(Update::SpeedStarted).await;
-            let _ = tx.send(Update::Speed(engine.run_speed().await)).await;
+            let _ = tx.send(Update::Speed(engine.run_speed(SPEED_DEADLINE).await)).await;
             last_speed = Some(Instant::now());
         }
     }
@@ -332,6 +335,9 @@ async fn event_loop(
     commands: &mpsc::Sender<Command>,
     paused: &AtomicBool,
 ) -> io::Result<()> {
+    // Keeps the elapsed time in the header moving while a check is running.
+    let mut redraw = tokio::time::interval(Duration::from_secs(1));
+    redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         terminal.draw(|f| draw(f, state))?;
         let action = tokio::select! {
@@ -344,6 +350,7 @@ async fn event_loop(
                 }
                 _ => None, // resize: just redraw
             },
+            _ = redraw.tick() => None,
             _ = tokio::signal::ctrl_c() => Some(Action::Quit),
         };
         match action {
@@ -585,7 +592,10 @@ fn draw(f: &mut Frame, state: &TuiState) {
 
 fn draw_header(f: &mut Frame, area: Rect, state: &TuiState) {
     let status = match (state.activity, state.paused) {
-        (Some(a), _) => a.cyan().bold(),
+        (Some((what, since)), _) => match since.elapsed().as_secs() {
+            0 => what.cyan().bold(),
+            s => format!("{what} {s}s").cyan().bold(),
+        },
         (None, true) => "PAUSED".yellow().bold(),
         (None, false) => "LIVE".green().bold(),
     };
