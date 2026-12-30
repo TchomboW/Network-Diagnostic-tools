@@ -89,6 +89,19 @@ impl Engine {
         self.run_as(&self.cfg.target).await
     }
 
+    /// Speed test only, regardless of `cfg.speed`. Lets callers keep it apart
+    /// from the latency checks, which it would otherwise disturb. `deadline`
+    /// applies to each direction.
+    pub async fn run_speed(&self, deadline: Duration) -> SpeedReport {
+        let c = &self.cfg;
+        speed::run(&self.client, c.speed_bytes_down, c.speed_bytes_up, deadline).await
+    }
+
+    /// Single HTTP check of an arbitrary URL with the configured timeout.
+    pub async fn check_url(&self, url: &str) -> HttpReport {
+        http::check(&self.client, url, self.cfg.timeout).await
+    }
+
     /// Full parallel diagnostic run against an explicit target.
     pub async fn run_as(&self, target: &str) -> Report {
         let start = Instant::now();

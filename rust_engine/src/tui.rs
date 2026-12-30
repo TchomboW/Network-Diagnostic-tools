@@ -1,125 +1,248 @@
-//! Interactive TUI dashboard (the feature the Go README promised but never
-//! shipped): live ping/DNS/TCP/HTTP/speed panels, latency sparkline, issue
-//! log, pause and run-now controls. Built on ratatui + crossterm.
+//! Interactive TUI dashboard: the original Go dashboard's layout (button bar,
+//! two-column metric grid, error samples, potential issues, recommendations,
+//! event log) on top of the Rust engine. Built on ratatui + crossterm.
 //!
-//! Keys: q = quit, p = pause/resume, r = run now.
+//! The speed test runs on its own, slower timer and strictly *after* the
+//! latency checks: running both at once saturates the link and shows up as
+//! false packet loss.
+//!
+//! Keys: p = pause/resume, r = run everything now, R = restart session,
+//! g = report, q = quit. Buttons also work with the mouse or Tab + Enter.
 
 use crate::{
     engine::{Engine, EngineConfig},
     issues::{JITTER_WARN_MS, LATENCY_WARN_MS, LOSS_WARN_PCT},
-    report::Report,
+    report::{Issue, Report, SpeedReport},
 };
 use ratatui::{
-    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
-    layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Stylize},
-    symbols::border,
+    crossterm::{
+        event::{
+            self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+            KeyModifiers, MouseButton, MouseEventKind,
+        },
+        execute,
+    },
+    layout::{Alignment, Constraint, Layout, Position, Rect},
+    style::{Color, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Paragraph, Sparkline, Wrap},
+    widgets::{Block, Clear, Paragraph, Wrap},
     Frame, Terminal,
 };
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const HISTORY_CAP: usize = 120;
-const LOG_CAP: usize = 40;
+const LOG_CAP: usize = 100;
+const ERROR_CAP: usize = 3;
+/// A speed below this fraction of the baseline is reported as an issue.
+const BASELINE_WARN_RATIO: f64 = 0.75;
+const ZSCALER_URL: &str = "https://www.zscaler.com/";
+const ZSCALER_WARN_MS: f64 = 2000.0;
+const ZSCALER_INTERVAL: Duration = Duration::from_secs(60);
+/// Per direction. Checks wait for the speed test, so a stalled one must give
+/// up quickly or the dashboard looks frozen.
+const SPEED_DEADLINE: Duration = Duration::from_secs(10);
+/// Below this height the metric grid collapses to one line per row.
+const FULL_HEIGHT: u16 = 37;
+
+/// Producer -> UI.
+enum Update {
+    ChecksStarted,
+    Checks(Box<Report>),
+    SpeedStarted,
+    Speed(SpeedReport),
+    /// `None` = unreachable, shown as N/A.
+    Zscaler(Option<f64>),
+}
+
+/// UI -> producer. Runs every check immediately, even while paused.
+enum Command {
+    RunNow,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Action {
+    Pause,
+    Restart,
+    Report,
+    Quit,
+}
+
+const BUTTONS: [Action; 4] = [Action::Pause, Action::Restart, Action::Report, Action::Quit];
 
 #[derive(Default)]
 struct TuiState {
+    target: String,
+    speed_enabled: bool,
     latest: Option<Report>,
-    avg_history: Vec<u64>,
-    loss_history: Vec<u64>,
-    down_history: Vec<u64>,
-    up_history: Vec<u64>,
-    paused: bool,
-    running: bool,
-    should_quit: bool,
+    speed: Option<SpeedReport>,
+    /// First successful speed test of the session (down, up) in Mbps.
+    baseline: Option<(f64, f64)>,
+    zscaler_ms: Option<f64>,
+    avg_history: VecDeque<f64>,
+    errors: VecDeque<String>,
     logs: VecDeque<String>,
+    activity: Option<(&'static str, Instant)>,
+    paused: bool,
+    focus: usize,
+    show_report: bool,
+}
+
+fn push_capped<T>(q: &mut VecDeque<T>, v: T, cap: usize) {
+    q.push_back(v);
+    while q.len() > cap {
+        q.pop_front();
+    }
+}
+
+/// "2026-12-08T12:34:56Z" -> "12:34:56"
+fn clock(ts: &str) -> &str {
+    ts.get(11..19).unwrap_or(ts)
 }
 
 impl TuiState {
-    fn update(&mut self, r: Report) {
-        self.running = false;
-        if let Some(last) = self.logs.back() {
-            if last == &r.issue_summary && r.issue_summary.is_empty() {
-                // avoid spamming identical empty summaries
-            }
-        }
-        self.logs.push_back(format!(
-            "{} {} run {:.0}ms{}",
-            r.timestamp,
-            r.host,
-            r.run_ms,
-            if r.issue_detected {
-                format!(" — {}", r.issue_summary)
-            } else {
-                String::new()
-            }
-        ));
-        while self.logs.len() > LOG_CAP {
-            self.logs.pop_front();
-        }
-        self.avg_history.push(r.ping.avg_ms as u64);
-        self.loss_history.push(r.ping.loss_pct as u64);
-        self.down_history.push(r.speed.download_mbps as u64);
-        self.up_history.push(r.speed.upload_mbps as u64);
-        for v in [
-            &mut self.avg_history,
-            &mut self.loss_history,
-            &mut self.down_history,
-            &mut self.up_history,
-        ] {
-            while v.len() > HISTORY_CAP {
-                v.remove(0);
-            }
-        }
-        self.latest = Some(r);
+    fn new(target: String, speed_enabled: bool) -> Self {
+        Self { target, speed_enabled, ..Default::default() }
     }
 
-    fn log(&mut self, msg: &str) {
-        self.logs.push_back(msg.to_string());
-        while self.logs.len() > LOG_CAP {
-            self.logs.pop_front();
+    fn log(&mut self, msg: impl AsRef<str>) {
+        let now = crate::report::utc_now_rfc3339();
+        push_capped(&mut self.logs, format!("{} {}", clock(&now), msg.as_ref()), LOG_CAP);
+    }
+
+    fn error(&mut self, msg: String) {
+        let now = crate::report::utc_now_rfc3339();
+        push_capped(&mut self.errors, format!("{} {msg}", clock(&now)), ERROR_CAP);
+    }
+
+    fn apply(&mut self, u: Update) {
+        match u {
+            Update::ChecksStarted => self.activity = Some(("CHECKING", Instant::now())),
+            Update::SpeedStarted => self.activity = Some(("SPEED TEST", Instant::now())),
+            Update::Checks(r) => {
+                self.activity = None;
+                for (name, e) in [
+                    ("ping", &r.ping.error),
+                    ("dns", &r.dns.error),
+                    ("tcp", &r.tcp.error),
+                    ("http", &r.http.error),
+                ] {
+                    if let Some(e) = e {
+                        self.error(format!("{name}: {e}"));
+                    }
+                }
+                if r.ping.received > 0 {
+                    push_capped(&mut self.avg_history, r.ping.avg_ms, HISTORY_CAP);
+                }
+                let outcome = if r.issue_detected { r.issue_summary.as_str() } else { "OK" };
+                self.log(format!("{} checked in {:.0} ms: {outcome}", r.host, r.run_ms));
+                self.latest = Some(*r);
+            }
+            Update::Speed(s) => {
+                self.activity = None;
+                if let Some(e) = &s.error {
+                    self.error(format!("speed: {e}"));
+                    self.log(format!("speed test problem: {e}"));
+                }
+                if s.download_mbps > 0.0 || s.upload_mbps > 0.0 {
+                    let first = self.baseline.is_none() && s.error.is_none();
+                    if first {
+                        self.baseline = Some((s.download_mbps, s.upload_mbps));
+                    }
+                    self.log(format!(
+                        "{}: DL {:.1} / UL {:.1} Mbps",
+                        if first { "baseline speed" } else { "speed test" },
+                        s.download_mbps,
+                        s.upload_mbps
+                    ));
+                }
+                self.speed = Some(s);
+            }
+            Update::Zscaler(ms) => self.zscaler_ms = ms,
         }
+    }
+
+    /// Forget everything measured so far; the next speed test is the baseline.
+    fn restart(&mut self) {
+        *self = Self {
+            logs: std::mem::take(&mut self.logs),
+            focus: self.focus,
+            ..Self::new(std::mem::take(&mut self.target), self.speed_enabled)
+        };
+        self.log("session restarted, measuring a new baseline");
+    }
+
+    /// Engine issues plus the dashboard-only ones (baseline, Zscaler).
+    fn issues(&self) -> Vec<Issue> {
+        let mut v = self.latest.as_ref().map(|r| r.issues.clone()).unwrap_or_default();
+        let mut warn = |code: &str, message: String| {
+            v.push(Issue { level: "warning".into(), code: code.into(), message })
+        };
+        if let (Some(s), Some((down, up))) = (&self.speed, self.baseline) {
+            for (code, name, now, base) in [
+                ("slow_download", "download", s.download_mbps, down),
+                ("slow_upload", "upload", s.upload_mbps, up),
+            ] {
+                if now > 0.0 && now < base * BASELINE_WARN_RATIO {
+                    warn(code, format!("{name} {now:.1} Mbps is below baseline {base:.1} Mbps"));
+                }
+            }
+        }
+        if let Some(ms) = self.zscaler_ms.filter(|ms| *ms > ZSCALER_WARN_MS) {
+            warn("slow_zscaler", format!("Zscaler latency {ms:.0} ms"));
+        }
+        v
     }
 }
 
-pub async fn run(cfg: EngineConfig, interval: Duration) -> io::Result<()> {
-    let engine = Arc::new(Engine::new(cfg));
+fn advice(code: &str) -> &'static str {
+    match code {
+        "unreachable" => "Target does not answer: check the cable/Wi-Fi, the router and the target itself.",
+        "packet_loss" => "Packets are being lost: check the cable or Wi-Fi signal, then ping your router.",
+        "high_latency" => "Latency is high: look for heavy traffic, a VPN or a distant target.",
+        "high_jitter" => "Latency is unstable: try a wired connection or pause large transfers.",
+        "dns_failure" | "slow_dns" => "DNS is failing or slow: try another resolver such as 1.1.1.1.",
+        "tcp_failure" => "The TCP port did not open: a firewall may block it, or the service is down.",
+        "http_failure" | "http_status" => "The web server is failing: check the URL and the service.",
+        "slow_download" | "slow_upload" => "Speed dropped well below baseline: check for other traffic, then press r.",
+        "slow_zscaler" => "Zscaler is slow: check VPN or proxy routes.",
+        _ => "Press r to re-run the checks and watch the event log.",
+    }
+}
+
+/// Best-effort terminal clean-up for the part ratatui does not own.
+fn release_mouse() {
+    let _ = execute!(io::stdout(), DisableMouseCapture);
+}
+
+pub async fn run(cfg: EngineConfig, interval: Duration, speed_interval: Duration) -> io::Result<()> {
+    let speed_enabled = cfg.speed;
+    let mut state = TuiState::new(cfg.target.clone(), speed_enabled);
+    // The engine's own (parallel) speed test stays off; see the module docs.
+    let engine = Engine::new(EngineConfig { speed: false, ..cfg });
     let paused = Arc::new(AtomicBool::new(false));
 
-    let (report_tx, mut report_rx) = mpsc::channel::<Report>(32);
-    let (manual_tx, mut manual_rx) = mpsc::channel::<()>(8);
-    let (key_tx, mut key_rx) = mpsc::channel::<KeyEvent>(32);
+    let (update_tx, mut update_rx) = mpsc::channel::<Update>(32);
+    let (command_tx, command_rx) = mpsc::channel::<Command>(8);
+    let (input_tx, mut input_rx) = mpsc::channel::<Event>(32);
 
-    // Producer: runs diagnostics on interval and on manual trigger.
-    {
-        let engine = engine.clone();
-        let paused = paused.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {}
-                    _ = manual_rx.recv() => {}
-                }
-                if paused.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let rep = engine.run().await;
-                if report_tx.send(rep).await.is_err() {
-                    break;
-                }
-            }
-        });
-    }
+    let schedule = Schedule { interval, speed_interval, speed_enabled };
+    tokio::spawn(produce(engine, schedule, paused.clone(), update_tx, command_rx));
 
-    // Key reader: blocking crossterm polling off the async runtime.
+    // ratatui's panic hook restores the screen, then calls this one.
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        release_mouse();
+        previous_hook(info);
+    }));
+    let mut terminal = ratatui::init();
+    let _ = execute!(io::stdout(), EnableMouseCapture);
+
+    // Input reader: blocking crossterm polling off the async runtime.
     tokio::spawn(async move {
         loop {
             let ev = tokio::task::spawn_blocking(|| {
@@ -131,76 +254,170 @@ pub async fn run(cfg: EngineConfig, interval: Duration) -> io::Result<()> {
             })
             .await;
             match ev {
-                Ok(Some(Event::Key(k))) if k.kind == KeyEventKind::Press => {
-                    if key_tx.send(k).await.is_err() {
+                Ok(Some(ev)) => {
+                    if input_tx.send(ev).await.is_err() {
                         break;
                     }
                 }
-                Ok(Some(Event::Resize(_, _))) => {}
-                _ => {}
+                Ok(None) => {
+                    if input_tx.is_closed() {
+                        break;
+                    }
+                }
+                Err(_) => break,
             }
         }
     });
 
-    let mut terminal = ratatui::init();
-    let mut state = TuiState::default();
-    state.log("monitoring started — q quit, p pause, r run now");
+    state.log("monitoring started");
+    let result =
+        event_loop(&mut terminal, &mut state, &mut update_rx, &mut input_rx, &command_tx, &paused).await;
 
-    let result = event_loop(&mut terminal, &mut state, &mut report_rx, &mut key_rx, &manual_tx, &paused).await;
-
+    release_mouse();
     ratatui::restore();
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+struct Schedule {
+    interval: Duration,
+    speed_interval: Duration,
+    speed_enabled: bool,
+}
+
+/// Runs the checks one group after another so they never disturb each other.
+async fn produce(
+    engine: Engine,
+    schedule: Schedule,
+    paused: Arc<AtomicBool>,
+    tx: mpsc::Sender<Update>,
+    mut commands: mpsc::Receiver<Command>,
+) {
+    let due = |last: Option<Instant>, every: Duration| last.is_none_or(|t| t.elapsed() >= every);
+    let (mut last_speed, mut last_zscaler) = (None, None);
+    let mut ticker = tokio::time::interval(schedule.interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let forced = tokio::select! {
+            _ = ticker.tick() => false,
+            c = commands.recv() => match c {
+                Some(Command::RunNow) => true,
+                None => return,
+            },
+        };
+        if paused.load(Ordering::Relaxed) && !forced {
+            continue;
+        }
+
+        let _ = tx.send(Update::ChecksStarted).await;
+        let report = engine.run().await;
+        // The UI is gone once a send fails.
+        if tx.send(Update::Checks(Box::new(report))).await.is_err() {
+            return;
+        }
+        if forced || due(last_zscaler, ZSCALER_INTERVAL) {
+            let r = engine.check_url(ZSCALER_URL).await;
+            let _ = tx.send(Update::Zscaler(r.ok.then_some(r.ttfb_ms))).await;
+            last_zscaler = Some(Instant::now());
+        }
+        if schedule.speed_enabled && (forced || due(last_speed, schedule.speed_interval)) {
+            let _ = tx.send(Update::SpeedStarted).await;
+            let _ = tx.send(Update::Speed(engine.run_speed(SPEED_DEADLINE).await)).await;
+            last_speed = Some(Instant::now());
+        }
+    }
+}
+
 async fn event_loop(
     terminal: &mut Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>,
     state: &mut TuiState,
-    report_rx: &mut mpsc::Receiver<Report>,
-    key_rx: &mut mpsc::Receiver<KeyEvent>,
-    manual_tx: &mpsc::Sender<()>,
-    paused: &Arc<AtomicBool>,
+    updates: &mut mpsc::Receiver<Update>,
+    input: &mut mpsc::Receiver<Event>,
+    commands: &mpsc::Sender<Command>,
+    paused: &AtomicBool,
 ) -> io::Result<()> {
-    let mut redraw = tokio::time::interval(Duration::from_millis(250));
+    // Keeps the elapsed time in the header moving while a check is running.
+    let mut redraw = tokio::time::interval(Duration::from_secs(1));
     redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
     loop {
         terminal.draw(|f| draw(f, state))?;
-        tokio::select! {
-            Some(rep) = report_rx.recv() => {
-                state.update(rep);
-            }
-            Some(k) = key_rx.recv() => {
-                match k.code {
-                    KeyCode::Char('q') => { state.should_quit = true; break; }
-                    KeyCode::Char('c') if k.modifiers.contains(event::KeyModifiers::CONTROL) => break,
-                    KeyCode::Char('p') => {
-                        let now = !paused.load(Ordering::Relaxed);
-                        paused.store(now, Ordering::Relaxed);
-                        state.paused = now;
-                        state.log(if now { "paused" } else { "resumed" });
-                    }
-                    KeyCode::Char('r') => {
-                        state.running = true;
-                        let _ = manual_tx.try_send(());
-                    }
-                    _ => {}
+        let action = tokio::select! {
+            Some(u) = updates.recv() => { state.apply(u); None }
+            Some(ev) = input.recv() => match ev {
+                Event::Key(k) if k.kind == KeyEventKind::Press => on_key(state, k, commands),
+                Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
+                    let size = terminal.size()?;
+                    on_click(state, Rect::new(0, 0, size.width, size.height), Position::new(m.column, m.row))
                 }
+                _ => None, // resize: just redraw
+            },
+            _ = redraw.tick() => None,
+            _ = tokio::signal::ctrl_c() => Some(Action::Quit),
+        };
+        match action {
+            Some(Action::Quit) => return Ok(()),
+            Some(Action::Report) => state.show_report = true,
+            Some(Action::Pause) => {
+                state.paused = !state.paused;
+                paused.store(state.paused, Ordering::Relaxed);
+                state.log(if state.paused { "paused" } else { "resumed" });
             }
-            _ = redraw.tick() => {}
-            _ = tokio::signal::ctrl_c() => break,
-        }
-        if state.should_quit {
-            break;
+            Some(Action::Restart) => {
+                state.restart();
+                paused.store(false, Ordering::Relaxed);
+                let _ = commands.try_send(Command::RunNow);
+            }
+            None => {}
         }
     }
-    Ok(())
 }
 
-fn color_for_ms(v: f64, warn: f64) -> Color {
-    if v <= 0.0 {
-        Color::DarkGray
-    } else if v > warn * 2.5 {
+fn on_key(state: &mut TuiState, k: KeyEvent, commands: &mpsc::Sender<Command>) -> Option<Action> {
+    if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+        return Some(Action::Quit);
+    }
+    if state.show_report {
+        state.show_report = false;
+        return None;
+    }
+    match k.code {
+        KeyCode::Char('q') => return Some(Action::Quit),
+        KeyCode::Char('p') => return Some(Action::Pause),
+        KeyCode::Char('R') => return Some(Action::Restart),
+        KeyCode::Char('g') => return Some(Action::Report),
+        KeyCode::Enter | KeyCode::Char(' ') => return Some(BUTTONS[state.focus]),
+        KeyCode::Tab | KeyCode::Right => state.focus = (state.focus + 1) % BUTTONS.len(),
+        KeyCode::BackTab | KeyCode::Left => {
+            state.focus = (state.focus + BUTTONS.len() - 1) % BUTTONS.len()
+        }
+        KeyCode::Char('r') => {
+            state.log("run requested");
+            let _ = commands.try_send(Command::RunNow);
+        }
+        _ => {}
+    }
+    None
+}
+
+fn on_click(state: &mut TuiState, root: Rect, at: Position) -> Option<Action> {
+    if state.show_report {
+        state.show_report = false;
+        return None;
+    }
+    let i = button_rects(root).iter().position(|r| r.contains(at))?;
+    state.focus = i;
+    Some(BUTTONS[i])
+}
+
+// ---- drawing ---------------------------------------------------------------
+
+/// The button bar is always the second row of the screen.
+fn button_rects(root: Rect) -> [Rect; 4] {
+    let row = Rect { y: root.y + 1, height: 1, ..root }.intersection(root);
+    Layout::horizontal([Constraint::Fill(1); 4]).spacing(1).areas(row)
+}
+
+fn color_for(v: f64, warn: f64) -> Color {
+    if v > warn * 2.5 {
         Color::Red
     } else if v > warn {
         Color::Yellow
@@ -209,240 +426,420 @@ fn color_for_ms(v: f64, warn: f64) -> Color {
     }
 }
 
+fn bar(value: f64, max: f64) -> String {
+    let filled = ((value / max).clamp(0.0, 1.0) * 10.0).round() as usize;
+    format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled))
+}
+
+/// The newest `width` samples as block characters, scaled to their maximum.
+fn sparkline(history: &VecDeque<f64>, width: usize) -> String {
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let recent = history.iter().skip(history.len().saturating_sub(width));
+    let max = recent.clone().copied().fold(f64::MIN_POSITIVE, f64::max);
+    recent.map(|v| LEVELS[((v / max * 7.0).round() as usize).min(7)]).collect()
+}
+
+fn metrics(state: &TuiState) -> [(&'static str, Line<'static>); 10] {
+    let na = || Line::from("N/A".dark_gray());
+    let value = |text: String, color: Color, detail: String| {
+        Line::from(vec![Span::from(text).fg(color).bold(), Span::from(format!("  {detail}"))])
+    };
+    let failed = || Line::from("FAILED".red().bold());
+
+    let (mut latency, mut jitter, mut loss) = (na(), na(), na());
+    let (mut tcp, mut dns, mut http) = (na(), na(), na());
+    let mut tcp_label = "TCP";
+    if let Some(r) = &state.latest {
+        let p = &r.ping;
+        if p.received > 0 {
+            latency = value(
+                format!("{:.1} ms", p.avg_ms),
+                color_for(p.avg_ms, LATENCY_WARN_MS),
+                format!("{}  {:.1}-{:.1} {}", sparkline(&state.avg_history, 16), p.min_ms, p.max_ms, p.method),
+            );
+            jitter = value(
+                format!("{:.1} ms", p.jitter_ms),
+                color_for(p.jitter_ms, JITTER_WARN_MS),
+                bar(p.jitter_ms, JITTER_WARN_MS * 2.0),
+            );
+        } else {
+            latency = Line::from("NO REPLY".red().bold());
+        }
+        let loss_color = match p.loss_pct {
+            l if l >= LOSS_WARN_PCT => Color::Red,
+            l if l > 0.0 => Color::Yellow,
+            _ => Color::Green,
+        };
+        loss = value(
+            format!("{:.1}%", p.loss_pct),
+            loss_color,
+            format!("{}  {}/{} replies", bar(p.loss_pct, 100.0), p.received, p.transmitted),
+        );
+        if r.tcp.port == 443 {
+            tcp_label = "TCP (443)";
+        }
+        tcp = if r.tcp.ok {
+            value(format!("{:.1} ms", r.tcp.elapsed_ms), Color::Cyan, format!("port {} open", r.tcp.port))
+        } else {
+            failed()
+        };
+        dns = if r.dns.ok {
+            let ip = r.dns.ips.first().cloned().unwrap_or_default();
+            let cached = if r.dns.cached { " (cached)" } else { "" };
+            value(format!("{:.1} ms", r.dns.elapsed_ms), Color::Yellow, format!("{ip}{cached}"))
+        } else {
+            failed()
+        };
+        http = if r.http.ok {
+            let color = if r.http.status >= 400 { Color::Red } else { Color::Magenta };
+            value(format!("{:.1} ms", r.http.ttfb_ms), color, format!("{} {}", r.http.status, r.http.status_text))
+        } else {
+            failed()
+        };
+    }
+
+    let speed = |pick: fn(&SpeedReport) -> f64, base: Option<f64>, color: Color| {
+        if !state.speed_enabled {
+            return Line::from("off (--no-speed)".dark_gray());
+        }
+        match &state.speed {
+            None => Line::from("measuring…".dark_gray()),
+            Some(s) if pick(s) <= 0.0 => failed(),
+            // The bar compares with the baseline: full = as fast as at start.
+            Some(s) => value(format!("{:.1} Mbps", pick(s)), color, bar(pick(s), base.unwrap_or(pick(s)))),
+        }
+    };
+    let download = speed(|s| s.download_mbps, state.baseline.map(|b| b.0), Color::Cyan);
+    let upload = speed(|s| s.upload_mbps, state.baseline.map(|b| b.1), Color::Green);
+    let zscaler = state.zscaler_ms.map_or_else(na, |ms| {
+        value(format!("{ms:.0} ms"), color_for(ms, ZSCALER_WARN_MS), bar(ms, ZSCALER_WARN_MS))
+    });
+    let baseline = state.baseline.map_or_else(na, |(down, up)| {
+        Line::from(format!("DL {down:.1} / UL {up:.1} Mbps").cyan())
+    });
+
+    [
+        ("LATENCY", latency),
+        ("JITTER", jitter),
+        ("PACKET LOSS", loss),
+        (tcp_label, tcp),
+        ("DNS RESOLUTION", dns),
+        ("HTTP TTFB", http),
+        ("DOWNLOAD", download),
+        ("UPLOAD", upload),
+        ("ZSCALER", zscaler),
+        ("BASELINE", baseline),
+    ]
+}
+
+fn panel(title: &str) -> Block<'static> {
+    Block::bordered().border_style(Style::new().dark_gray()).title(format!(" {title} ").white().bold())
+}
+
 fn draw(f: &mut Frame, state: &TuiState) {
     let root = f.area();
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(6),
-            Constraint::Length(7),
-            Constraint::Length(1),
-        ])
-        .split(root);
+    let full = root.height >= FULL_HEIGHT;
+    let (grid_h, errors_h) = if full { (15, 5) } else { (7, 4) };
+    let [header, _buttons, grid, errors, findings, log, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(grid_h),
+        Constraint::Length(errors_h),
+        Constraint::Length(if full { 8 } else { 5 }),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(root);
 
-    draw_header(f, outer[0], state);
+    draw_header(f, header, state);
+    draw_buttons(f, root, state);
+    draw_grid(f, grid, state, full);
 
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(40), Constraint::Percentage(30), Constraint::Percentage(30)])
-        .split(outer[1]);
-    draw_ping(f, cols[0], state);
-    draw_checks(f, cols[1], state);
-    draw_speed_issues(f, cols[2], state);
-
-    draw_logs(f, outer[2], state);
-    draw_footer(f, outer[3], state);
-}
-
-fn draw_header(f: &mut Frame, area: Rect, state: &TuiState) {
-    let target = state
-        .latest
-        .as_ref()
-        .map(|r| r.target.as_str())
-        .unwrap_or("-");
-    let status = if state.paused {
-        "PAUSED".yellow().bold().to_string()
-    } else if state.running {
-        "RUNNING…".cyan().to_string()
+    let lines: Vec<Line> = if state.errors.is_empty() {
+        vec![Line::from("No errors detected.".green())]
     } else {
-        "LIVE".green().bold().to_string()
+        // Newest first, so a short panel still shows the latest one.
+        state.errors.iter().rev().map(|e| Line::from(e.clone().red())).collect()
     };
-    let line = Line::from(vec![
-        Span::from(" network_tool ").bold(),
-        Span::from(format!("target: {target}  ")),
-        Span::from(status),
-        Span::from(format!(
-            "   {}   ",
-            state.latest.as_ref().map(|r| r.timestamp.clone()).unwrap_or_else(|| "-".into())
-        ))
-        .dim(),
-    ]);
-    f.render_widget(Paragraph::new(line), area);
-}
+    f.render_widget(Paragraph::new(lines).block(panel("ERROR SAMPLES (last 3)")), errors);
 
-fn panel(title: &str) -> Block<'_> {
-    Block::bordered()
-        .border_set(border::ROUNDED)
-        .title_top(Line::from(format!(" {title} ")))
-        .title_alignment(ratatui::layout::Alignment::Center)
-}
-
-fn draw_ping(f: &mut Frame, area: Rect, state: &TuiState) {
-    let mut lines: Vec<Line> = Vec::new();
-    match &state.latest {
-        Some(r) => {
-            let p = &r.ping;
-            let c = color_for_ms(p.avg_ms, LATENCY_WARN_MS);
-            lines.push(Line::from(vec![
-                Span::from(" method  "),
-                Span::from(&p.method).cyan(),
-                Span::from(format!("  ({} probes)", p.transmitted)),
-            ]));
-            lines.push(Line::from(vec![
-                Span::from(" avg     "),
-                Span::from(format!("{:.1} ms", p.avg_ms)).fg(c).bold(),
-            ]));
-            lines.push(Line::from(vec![
-                Span::from(" min/max "),
-                Span::from(format!("{:.1} / {:.1} ms", p.min_ms, p.max_ms)),
-            ]));
-            let jc = color_for_ms(p.jitter_ms, JITTER_WARN_MS);
-            lines.push(Line::from(vec![
-                Span::from(" jitter  "),
-                Span::from(format!("{:.1} ms", p.jitter_ms)).fg(jc),
-            ]));
-            let lc = if p.loss_pct >= LOSS_WARN_PCT {
-                Color::Red
-            } else if p.loss_pct > 0.0 {
-                Color::Yellow
-            } else {
-                Color::Green
-            };
-            lines.push(Line::from(vec![
-                Span::from(" loss    "),
-                Span::from(format!("{:.1}%  ({}/{})", p.loss_pct, p.received, p.transmitted)).fg(lc),
-            ]));
-            lines.push(Line::from(""));
-            if !state.avg_history.is_empty() {
-                lines.push(Line::from(Span::from("avg ms (history)").dim()));
-            }
-        }
-        None => lines.push(Line::from(Span::from("waiting for first run…").dim())),
-    }
-    let block = panel("PING");
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-
-    if area.height > 10 && !state.avg_history.is_empty() {
-        let spark_area = Rect {
-            x: inner.x,
-            y: inner.y + inner.height.saturating_sub(2),
-            width: inner.width,
-            height: 2,
-        };
-        f.render_widget(Sparkline::default().data(state.avg_history.clone()), spark_area);
-    }
-}
-
-fn draw_checks(f: &mut Frame, area: Rect, state: &TuiState) {
-    let mut lines: Vec<Line> = Vec::new();
-    if let Some(r) = &state.latest {
-        // DNS
-        let dns_c = if r.dns.ok { Color::Green } else { Color::Red };
-        lines.push(Line::from(vec![
-            Span::from("DNS   ").bold(),
-            Span::from(if r.dns.ok { "OK" } else { "FAIL" }).fg(dns_c),
-            Span::from(format!(
-                "  {:.1}ms{}  {}",
-                r.dns.elapsed_ms,
-                if r.dns.cached { " (cached)" } else { "" },
-                r.dns.ips.first().map(|s| s.as_str()).unwrap_or("-")
-            )),
-        ]));
-        if let Some(e) = &r.dns.error {
-            lines.push(Line::from(Span::from(format!("      {e}")).red().dim()));
-        }
-        // TCP
-        let tcp_c = if r.tcp.ok { Color::Green } else { Color::Red };
-        lines.push(Line::from(vec![
-            Span::from("TCP   ").bold(),
-            Span::from(format!(":{} ", r.tcp.port)),
-            Span::from(if r.tcp.ok { "OK" } else { "FAIL" }).fg(tcp_c),
-            Span::from(format!("  {:.1}ms", r.tcp.elapsed_ms)),
-        ]));
-        if let Some(e) = &r.tcp.error {
-            lines.push(Line::from(Span::from(format!("      {e}")).red().dim()));
-        }
-        // HTTP
-        let http_c = if !r.http.ok || r.http.status >= 500 {
-            Color::Red
-        } else if r.http.status >= 400 {
-            Color::Yellow
-        } else {
-            Color::Green
-        };
-        lines.push(Line::from(vec![
-            Span::from("HTTP  ").bold(),
-            Span::from(if r.http.ok {
-                format!("{} {}", r.http.status, r.http.status_text)
-            } else {
-                "FAIL".into()
-            })
-            .fg(http_c),
-        ]));
-        lines.push(Line::from(format!("      TTFB {:.1} ms", r.http.ttfb_ms)));
-        if let Some(e) = &r.http.error {
-            lines.push(Line::from(Span::from(format!("      {e}")).red().dim()));
-        }
+    let [issues_area, advice_area] = if full {
+        Layout::vertical([Constraint::Fill(1); 2]).areas(findings)
     } else {
-        lines.push(Line::from(Span::from("waiting…").dim()));
-    }
-    let block = panel("CHECKS");
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-}
+        Layout::horizontal([Constraint::Fill(1); 2]).areas(findings)
+    };
+    draw_findings(f, issues_area, advice_area, state);
 
-fn draw_speed_issues(f: &mut Frame, area: Rect, state: &TuiState) {
-    let mut lines: Vec<Line> = Vec::new();
-    if let Some(r) = &state.latest {
-        if r.speed.skipped {
-            lines.push(Line::from(Span::from("speed test skipped").dim()));
-        } else {
-            lines.push(Line::from(vec![
-                Span::from("down  "),
-                Span::from(format!("{:.1} Mbps", r.speed.download_mbps)).cyan().bold(),
-            ]));
-            lines.push(Line::from(vec![
-                Span::from("up    "),
-                Span::from(format!("{:.1} Mbps", r.speed.upload_mbps)).green().bold(),
-            ]));
-            if let Some(e) = &r.speed.error {
-                lines.push(Line::from(Span::from(format!("  {e}")).yellow().dim()));
-            }
-        }
-        lines.push(Line::from(""));
-        if r.issue_detected {
-            for issue in r.issues.iter().take(6) {
-                let c = if issue.level == "error" { Color::Red } else { Color::Yellow };
-                lines.push(Line::from(vec![
-                    Span::from(if issue.level == "error" { "ERR " } else { "WARN" }).fg(c).bold(),
-                    Span::from(&issue.message).fg(c),
-                ]));
-            }
-        } else {
-            lines.push(Line::from(Span::from("no issues detected").green()));
-        }
-    } else {
-        lines.push(Line::from(Span::from("waiting…").dim()));
-    }
-    let block = panel("SPEED / ISSUES");
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-}
-
-fn draw_logs(f: &mut Frame, area: Rect, state: &TuiState) {
-    let block = panel("EVENTS");
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    let start = state.logs.len().saturating_sub(inner.height as usize);
+    let visible = log.height.saturating_sub(2) as usize;
     let lines: Vec<Line> = state
         .logs
         .iter()
-        .skip(start)
-        .map(|s| Line::from(Span::from(s.as_str()).dim()))
+        .skip(state.logs.len().saturating_sub(visible))
+        .map(|s| Line::from(s.as_str()))
         .collect();
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    f.render_widget(
+        Paragraph::new(lines).block(panel("Event Log (UTC)").title_alignment(Alignment::Center)),
+        log,
+    );
+
+    let hint = " p pause · r run now · R restart · g report · q quit · Tab/Enter or mouse for buttons";
+    f.render_widget(Paragraph::new(hint).dim(), footer);
+
+    if state.show_report {
+        draw_report(f, root, state);
+    }
 }
 
-fn draw_footer(f: &mut Frame, area: Rect, state: &TuiState) {
-    let hint = if state.paused {
-        "q quit · p resume · r run now"
-    } else {
-        "q quit · p pause · r run now"
+fn draw_header(f: &mut Frame, area: Rect, state: &TuiState) {
+    let status = match (state.activity, state.paused) {
+        (Some((what, since)), _) => match since.elapsed().as_secs() {
+            0 => what.cyan().bold(),
+            s => format!("{what} {s}s").cyan().bold(),
+        },
+        (None, true) => "PAUSED".yellow().bold(),
+        (None, false) => "LIVE".green().bold(),
     };
-    f.render_widget(Paragraph::new(Line::from(Span::from(format!(" {hint}")).dim())), area);
+    let line = Line::from(vec![
+        "Network Monitoring Dashboard".bold(),
+        Span::from(format!("  {}  ", state.target)),
+        status,
+    ]);
+    f.render_widget(Paragraph::new(line).centered(), area);
+}
+
+fn draw_buttons(f: &mut Frame, root: Rect, state: &TuiState) {
+    for (i, (area, action)) in button_rects(root).into_iter().zip(BUTTONS).enumerate() {
+        let label = match action {
+            Action::Pause if state.paused => "Resume",
+            Action::Pause => "Pause",
+            Action::Restart => "Restart",
+            Action::Report => "Generate Report",
+            Action::Quit => "Quit",
+        };
+        let style = if i == state.focus {
+            Style::new().black().on_white().bold()
+        } else {
+            Style::new().white().on_blue()
+        };
+        f.render_widget(Paragraph::new(label).centered().style(style), area);
+    }
+}
+
+fn draw_grid(f: &mut Frame, area: Rect, state: &TuiState, full: bool) {
+    let cells = metrics(state);
+    let block = panel("METRICS");
+    let inner = if full { area } else { block.inner(area) };
+    if !full {
+        f.render_widget(block, area);
+    }
+    let rows: [Rect; 5] = Layout::vertical([Constraint::Length(if full { 3 } else { 1 }); 5]).areas(inner);
+    for (i, (label, value)) in cells.into_iter().enumerate() {
+        let cols: [Rect; 2] = Layout::horizontal([Constraint::Fill(1); 2])
+            .spacing(if full { 0 } else { 2 })
+            .areas(rows[i / 2]);
+        let cell = cols[i % 2];
+        if full {
+            f.render_widget(Paragraph::new(value).block(panel(label)), cell);
+        } else {
+            let mut line = Line::from(format!("{label:<15}").bold());
+            line.spans.extend(value.spans);
+            f.render_widget(Paragraph::new(line), cell);
+        }
+    }
+}
+
+fn draw_findings(f: &mut Frame, issues_area: Rect, advice_area: Rect, state: &TuiState) {
+    let issues = state.issues();
+    let (mut found, mut todo): (Vec<Line>, Vec<Line>) = (vec![], vec![]);
+    if state.latest.is_none() {
+        found.push(Line::from("Analyzing network conditions...".dark_gray()));
+        todo.push(Line::from("Waiting for the first results...".dark_gray()));
+    } else if issues.is_empty() {
+        found.push(Line::from("No issues detected.".green()));
+        todo.push(Line::from("- Network looks stable. Continue monitoring in real time.".green()));
+    } else {
+        let mut seen = Vec::new();
+        for i in &issues {
+            let color = if i.level == "error" { Color::Red } else { Color::Yellow };
+            found.push(Line::from(i.message.clone().fg(color)));
+            let tip = advice(&i.code);
+            if !seen.contains(&tip) {
+                seen.push(tip);
+                todo.push(Line::from(format!("- {tip}").yellow()));
+            }
+        }
+    }
+    let wrap = Wrap { trim: true };
+    f.render_widget(Paragraph::new(found).wrap(wrap).block(panel("POTENTIAL ISSUES")), issues_area);
+    f.render_widget(Paragraph::new(todo).wrap(wrap).block(panel("RECOMMENDATIONS")), advice_area);
+}
+
+fn draw_report(f: &mut Frame, root: Rect, state: &TuiState) {
+    let mut lines = vec![Line::from(format!("Target: {}", state.target))];
+    match &state.latest {
+        Some(r) => lines.push(Line::from(format!("Last check: {}", r.timestamp))),
+        None => lines.push(Line::from("No results yet.")),
+    }
+    lines.push(Line::default());
+    for (label, value) in metrics(state) {
+        let mut line = Line::from(format!("{label:<15}").bold());
+        line.spans.extend(value.spans);
+        lines.push(line);
+    }
+    lines.push(Line::default());
+    let issues = state.issues();
+    if issues.is_empty() {
+        lines.push(Line::from("Issues: none"));
+    }
+    lines.extend(issues.iter().map(|i| Line::from(format!("Issue: {}", i.message).yellow())));
+    lines.extend(state.errors.iter().map(|e| Line::from(format!("Error: {e}").red())));
+
+    let width = root.width.min(84);
+    let height = root.height.min(lines.len() as u16 + 2);
+    let area = Rect {
+        x: root.x + (root.width - width) / 2,
+        y: root.y + (root.height - height) / 2,
+        width,
+        height,
+    };
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(panel("REPORT (any key to close)")), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::{DnsReport, HttpReport, PingReport, TcpReport};
+    use ratatui::backend::TestBackend;
+
+    fn report() -> Report {
+        Report {
+            timestamp: "2026-12-08T12:34:56Z".into(),
+            target: "example.com".into(),
+            host: "example.com".into(),
+            run_ms: 100.0,
+            ping: PingReport {
+                method: "icmp".into(), transmitted: 4, received: 4, loss_pct: 0.0,
+                min_ms: 10.0, avg_ms: 12.0, max_ms: 15.0, jitter_ms: 1.0, rtts_ms: vec![], error: None,
+            },
+            dns: DnsReport { ok: true, elapsed_ms: 5.0, ips: vec!["192.0.2.1".into()], cached: false, error: None },
+            tcp: TcpReport { ok: true, port: 443, elapsed_ms: 10.0, error: None },
+            http: HttpReport {
+                ok: true, url: "https://example.com".into(), status: 200, status_text: "OK".into(),
+                ttfb_ms: 50.0, total_ms: 50.0, error: None,
+            },
+            speed: speed(0.0, 0.0),
+            issue_detected: false,
+            issue_summary: String::new(),
+            issues: vec![],
+        }
+    }
+
+    fn speed(down: f64, up: f64) -> SpeedReport {
+        SpeedReport {
+            skipped: false, download_mbps: down, upload_mbps: up,
+            download_bytes: 0, upload_bytes: 0, error: None,
+        }
+    }
+
+    fn state() -> TuiState {
+        TuiState::new("example.com".into(), true)
+    }
+
+    fn render(state: &TuiState, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, state)).unwrap();
+        t.backend().to_string()
+    }
+
+    const SECTIONS: [&str; 19] = [
+        "Pause", "Restart", "Generate Report", "Quit", "LATENCY", "JITTER", "PACKET LOSS", "TCP (443)",
+        "DNS RESOLUTION", "HTTP TTFB", "DOWNLOAD", "UPLOAD", "ZSCALER", "BASELINE", "ERROR SAMPLES",
+        "POTENTIAL ISSUES", "RECOMMENDATIONS", "Event Log", "192.0.2.1",
+    ];
+
+    #[test]
+    fn every_section_is_visible_in_full_and_compact_layouts() {
+        let mut s = state();
+        s.apply(Update::Checks(Box::new(report())));
+        for (w, h) in [(140, 50), (100, FULL_HEIGHT), (80, 24)] {
+            let screen = render(&s, w, h);
+            for section in SECTIONS {
+                assert!(screen.contains(section), "{section} missing at {w}x{h}:\n{screen}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_terminals_do_not_panic() {
+        let mut s = state();
+        s.apply(Update::Checks(Box::new(report())));
+        for show_report in [false, true] {
+            s.show_report = show_report;
+            for (w, h) in [(1, 1), (5, 2), (20, 5), (40, 12)] {
+                render(&s, w, h);
+                button_rects(Rect::new(0, 0, w, h));
+            }
+        }
+    }
+
+    #[test]
+    fn first_good_speed_test_is_the_baseline_and_drops_are_issues() {
+        let mut s = state();
+        s.apply(Update::Checks(Box::new(report())));
+        s.apply(Update::Speed(speed(100.0, 50.0)));
+        assert_eq!(s.baseline, Some((100.0, 50.0)));
+        assert!(s.issues().is_empty());
+
+        s.apply(Update::Speed(speed(60.0, 45.0)));
+        assert_eq!(s.baseline, Some((100.0, 50.0)));
+        let codes: Vec<String> = s.issues().into_iter().map(|i| i.code).collect();
+        assert_eq!(codes, ["slow_download"]);
+        assert!(render(&s, 140, 50).contains("below baseline"));
+    }
+
+    #[test]
+    fn failed_speed_test_never_becomes_the_baseline() {
+        let mut s = state();
+        s.apply(Update::Speed(SpeedReport { error: Some("upload: x".into()), ..speed(100.0, 0.0) }));
+        assert_eq!(s.baseline, None);
+        assert_eq!(s.errors.len(), 1);
+    }
+
+    #[test]
+    fn restart_forgets_measurements_but_keeps_target_and_log() {
+        let mut s = state();
+        s.apply(Update::Checks(Box::new(report())));
+        s.apply(Update::Speed(speed(100.0, 50.0)));
+        s.paused = true;
+        s.restart();
+        assert!(s.latest.is_none() && s.baseline.is_none() && !s.paused);
+        assert_eq!(s.target, "example.com");
+        assert!(s.speed_enabled && s.logs.len() == 3);
+    }
+
+    #[test]
+    fn clicks_hit_the_button_under_the_cursor() {
+        let mut s = state();
+        let root = Rect::new(0, 0, 80, 24);
+        for (rect, action) in button_rects(root).into_iter().zip(BUTTONS) {
+            assert_eq!(on_click(&mut s, root, Position::new(rect.x, rect.y)), Some(action));
+        }
+        assert_eq!(on_click(&mut s, root, Position::new(5, 10)), None);
+        // With the report open, a click only closes it.
+        s.show_report = true;
+        assert_eq!(on_click(&mut s, root, Position::new(0, 1)), None);
+        assert!(!s.show_report);
+    }
+
+    #[test]
+    fn no_reply_is_not_shown_as_zero_latency() {
+        let mut s = state();
+        let mut r = report();
+        r.ping.received = 0;
+        r.ping.loss_pct = 100.0;
+        s.apply(Update::Checks(Box::new(r)));
+        assert!(render(&s, 140, 50).contains("NO REPLY"));
+        assert!(s.avg_history.is_empty());
+    }
 }

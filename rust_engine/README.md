@@ -1,4 +1,4 @@
-# network_tool — Rust engine v0.2.0
+# network_tool — Rust engine v0.3.0
 
 Fast, portable network diagnostics as a **single static binary**: real ICMP ping
 (loss/jitter), DNS with TTL cache, TCP connectivity, HTTP TTFB, Cloudflare speed
@@ -10,7 +10,7 @@ an honest, machine-readable report.
 
 ```bash
 cargo build --release          # → target/release/network_tool
-cargo test                     # 35 loopback-only tests (no internet needed)
+cargo test                     # 42 loopback-only tests (no internet needed)
 cargo clippy --all-targets     # lint gate: must stay warning-free
 
 ./target/release/network_tool -t example.com          # one-shot
@@ -36,7 +36,7 @@ Exit codes: `0` clean · `2` issues detected · `1` usage error.
 | `speed.rs` | streamed Cloudflare `__down`/`__up` with a hard deadline |
 | `issues.rs` | threshold detection: unreachable, loss, latency, jitter, HTTP class |
 | `report.rs` | JSON schema: full `Report` + Go-compatible flat `Metrics` |
-| `tui.rs` | ratatui dashboard: panels, sparkline, event log, q/p/r keys |
+| `tui.rs` | ratatui dashboard: button bar, metric grid, baseline, issues, recommendations, event log |
 | `web.rs` | axum API (`/api/metrics|report|history|set-target|toggle-pause`) + embedded UI |
 | `bench.rs` | N-run benchmark with min/avg/p95/max table |
 | `config.rs` | target normalization (URL/IPv6/zone/brackets), duration parsing |
