@@ -1,12 +1,24 @@
-//! "Ask AI": turns the results into a short question for an AI chat, opened in
-//! the user's own browser. Needs no account, key or local model.
+//! "Ask AI": turns the results into a short question and asks a free AI service
+//! that needs no account or key. When that fails, the user can open the same
+//! question in the browser.
 //!
 //! The question holds measurements and findings only. Host names, addresses,
 //! URLs and raw error texts (which contain them) are left out, because the
 //! question goes to a third party.
 
 use crate::report::{Issue, Report};
+use serde_json::{json, Value};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// Kilo AI Gateway, which allows its free models without an account. Requests
+/// are limited per IP address, and may be logged and used to improve services.
+const API_URL: &str = "https://api.kilo.ai/api/gateway/chat/completions";
+pub const PROVIDER: &str = "Kilo AI";
+/// Picks a free model that is available. One retry, as it may pick another.
+const MODELS: [&str; 2] = ["kilo-auto/free", "kilo-auto/free"];
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_ANSWER_CHARS: usize = 700;
 
 /// Google AI Mode with the question filled in.
 const AI_URL: &str = "https://www.google.com/search?udm=50";
@@ -63,6 +75,58 @@ fn kind(error: &Option<String>) -> &'static str {
     } else {
         ""
     }
+}
+
+/// The answer, or a short reason why there is none.
+pub async fn ask(client: &reqwest::Client, question: &str) -> Result<String, String> {
+    ask_at(client, API_URL, question).await
+}
+
+async fn ask_at(client: &reqwest::Client, api: &str, question: &str) -> Result<String, String> {
+    let mut reason = String::new();
+    for model in MODELS {
+        let body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": question}],
+            // Some free models spend part of this on reasoning.
+            "max_tokens": 800,
+        });
+        let sent = client.post(api).json(&body).timeout(ANSWER_TIMEOUT).send().await;
+        let response = match sent {
+            Ok(r) => r,
+            // Another model at the same address would not connect either.
+            Err(e) if e.is_connect() => return Err("the AI service cannot be reached".into()),
+            Err(_) => {
+                reason = "the AI service did not answer in time".into();
+                continue;
+            }
+        };
+        reason = match response.status().as_u16() {
+            200 => match response.json::<Value>().await.ok().as_ref().and_then(answer) {
+                Some(text) => return Ok(text),
+                None => "the AI service sent no usable answer".into(),
+            },
+            429 => "the free limit is used up, try again later".into(),
+            status => format!("the AI service answered HTTP {status}"),
+        };
+    }
+    Err(reason)
+}
+
+/// Plain text of a chat completion: no Markdown marks and no control
+/// characters, which could otherwise manipulate the terminal.
+fn answer(body: &Value) -> Option<String> {
+    let raw = body["choices"][0]["message"]["content"].as_str()?;
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    let text: String =
+        words.join(" ").replace("**", "").chars().filter(|c| !c.is_control()).collect();
+    if text.is_empty() {
+        return None;
+    }
+    if text.chars().count() > MAX_ANSWER_CHARS {
+        return Some(text.chars().take(MAX_ANSWER_CHARS).chain(['…']).collect());
+    }
+    Some(text)
 }
 
 pub fn url(question: &str) -> String {
@@ -148,6 +212,60 @@ mod tests {
         let q = question(&r, &detect(&r), None);
         safe(&q);
         assert!(q.contains("DNS failed (unknown name)") && q.contains("dns failure"), "{q}");
+    }
+
+    /// Answers one request per canned response; returns the URL to ask.
+    async fn fake_service(responses: Vec<(u16, String)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for (status, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut [0u8; 4096]).await;
+                let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all((head + &body).as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        url
+    }
+
+    fn completion(text: &str) -> String {
+        json!({"choices": [{"message": {"content": text}}]}).to_string()
+    }
+
+    #[tokio::test]
+    async fn busy_model_falls_back_to_the_next_one() {
+        let api = fake_service(vec![(429, "{}".into()), (200, completion("Check the\n**certificate**."))]).await;
+        let got = ask_at(&reqwest::Client::new(), &api, "q").await;
+        assert_eq!(got, Ok("Check the certificate.".into()));
+    }
+
+    #[tokio::test]
+    async fn failures_have_a_readable_reason() {
+        let client = reqwest::Client::new();
+        for (responses, reason) in [
+            (vec![(429, "{}".into()), (429, "{}".into())], "free limit"),
+            (vec![(200, "not json".into()), (200, completion(" "))], "no usable answer"),
+            (vec![(401, "{}".into()), (403, "{}".into())], "HTTP 403"),
+        ] {
+            let api = fake_service(responses).await;
+            let got = ask_at(&client, &api, "q").await.unwrap_err();
+            assert!(got.contains(reason), "{got}");
+        }
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        assert!(ask_at(&client, &closed, "q").await.unwrap_err().contains("cannot be reached"));
+    }
+
+    #[test]
+    fn answers_cannot_control_the_terminal_or_flood_it() {
+        let body = |s: &str| serde_json::from_str::<Value>(&completion(s)).unwrap();
+        assert_eq!(answer(&body("a\x1b[2Jb\x07")).unwrap(), "a[2Jb");
+        assert_eq!(answer(&body(&"é".repeat(5000))).unwrap().chars().count(), MAX_ANSWER_CHARS + 1);
     }
 
     #[test]

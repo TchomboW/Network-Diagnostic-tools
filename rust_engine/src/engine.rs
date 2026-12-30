@@ -81,6 +81,10 @@ impl Engine {
         &self.cfg
     }
 
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
     pub fn dns_stats(&self) -> (u64, u64) {
         self.cache.stats()
     }

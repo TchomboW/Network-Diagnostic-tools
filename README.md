@@ -14,7 +14,7 @@ The retired v0.1.0 Go original remains in git history and in the [v0.1.0 release
 
 ## Unreleased
 
-**New: Ask AI** — press `a` in `--tui` to open Google AI Mode in your browser with the results filled in as a question. No key or local model needed. The question is also shown and copied, so you can paste it into any AI (for example over SSH). It contains measurements and findings, never the target's name or address.
+**New: Ask AI** — press `a` in `--tui` for a short AI conclusion, shown in the dashboard. No account, key or local model needed: it uses the free models of the Kilo AI Gateway, which may log questions and use them to improve services. If that is unavailable, press `b` to open the same question in Google AI Mode, or paste it into any other AI. The question contains measurements and findings, never the target's name or address. Nothing is sent until you press `a`.
 
 **More accurate issues and recommendations** (Rust and Go engines)
 
@@ -141,7 +141,7 @@ network_tool --tui --speed-interval 1m     # speed test every minute
 | `r` | run every check now |
 | `R` | restart the session and measure a new baseline |
 | `g` | show the report |
-| `a` | ask an AI about the results in your browser |
+| `a` | ask an AI about the results (`b` in the popup: ask in the browser instead) |
 | `q` | quit |
 | Tab / arrows + Enter, or mouse | use the buttons |
 

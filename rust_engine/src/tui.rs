@@ -67,6 +67,8 @@ enum Update {
     Speed(SpeedReport),
     /// `None` = no answer.
     Zscaler(Option<f64>),
+    /// Answer to `question`, or why there is none.
+    AiAnswer { question: String, answer: Result<String, String> },
 }
 
 /// UI -> producer. Runs every check immediately, even while paused.
@@ -80,6 +82,8 @@ enum Action {
     Restart,
     Report,
     AskAi,
+    /// Open the popup's question in the browser instead.
+    AiInBrowser,
     Quit,
 }
 
@@ -110,8 +114,10 @@ struct TuiState {
 
 struct AiPopup {
     question: String,
-    /// Whether a browser was started with the question.
-    opened: bool,
+    /// `None` while waiting.
+    answer: Option<Result<String, String>>,
+    /// Whether a browser started, once the user asked for one.
+    opened: Option<bool>,
 }
 
 fn push_capped<T>(q: &mut VecDeque<T>, v: T, cap: usize) {
@@ -189,6 +195,12 @@ impl TuiState {
                 self.speed = Some(s);
             }
             Update::Zscaler(ms) => self.zscaler = Some(ms),
+            Update::AiAnswer { question, answer } => {
+                // The popup may be closed by now, or hold a newer question.
+                if let Some(p) = self.ai.as_mut().filter(|p| p.question == question) {
+                    p.answer = Some(answer);
+                }
+            }
         }
     }
 
@@ -297,6 +309,8 @@ pub async fn run(cfg: EngineConfig, interval: Duration, speed_interval: Duration
 
     let schedule = Schedule { interval, speed_interval, speed_enabled };
     let speed_running = Arc::new(AtomicBool::new(false));
+    let ai_client = engine.client().clone();
+    let ai_tx = update_tx.clone();
     tokio::spawn(live_pings(engine.clone(), paused.clone(), speed_running.clone(), update_tx.clone()));
     tokio::spawn(produce(engine, schedule, paused.clone(), speed_running, update_tx, command_rx));
 
@@ -338,7 +352,14 @@ pub async fn run(cfg: EngineConfig, interval: Duration, speed_interval: Duration
 
     state.log("monitoring started");
     let result =
-        event_loop(&mut terminal, &mut state, &mut update_rx, &mut input_rx, &command_tx, &paused).await;
+        event_loop(&mut terminal, &mut state, &mut update_rx, &mut input_rx, &command_tx, &paused, |q| {
+            let (client, tx) = (ai_client.clone(), ai_tx.clone());
+            tokio::spawn(async move {
+                let answer = ai::ask(&client, &q).await;
+                let _ = tx.send(Update::AiAnswer { question: q, answer }).await;
+            });
+        })
+        .await;
 
     release_mouse();
     ratatui::restore();
@@ -428,6 +449,7 @@ async fn event_loop(
     input: &mut mpsc::Receiver<Event>,
     commands: &mpsc::Sender<Command>,
     paused: &AtomicBool,
+    ask: impl Fn(String),
 ) -> io::Result<()> {
     // Keeps the elapsed time in the header moving while a check is running.
     let mut redraw = tokio::time::interval(Duration::from_secs(1));
@@ -450,7 +472,15 @@ async fn event_loop(
         match action {
             Some(Action::Quit) => return Ok(()),
             Some(Action::Report) => state.show_report = true,
-            Some(Action::AskAi) => ask_ai(state),
+            Some(Action::AskAi) => match state.ai_question() {
+                Some(question) => {
+                    state.log("asking AI");
+                    state.ai = Some(AiPopup { question: question.clone(), answer: None, opened: None });
+                    ask(question);
+                }
+                None => state.log("no results to ask about yet"),
+            },
+            Some(Action::AiInBrowser) => ai_in_browser(state),
             Some(Action::Pause) => {
                 state.paused = !state.paused;
                 paused.store(state.paused, Ordering::Relaxed);
@@ -466,23 +496,22 @@ async fn event_loop(
     }
 }
 
-/// Opens the question in the browser. It is shown and copied as well, for when
-/// there is no browser, no internet, or the user prefers another AI.
-fn ask_ai(state: &mut TuiState) {
-    let Some(question) = state.ai_question() else {
-        state.log("no results to ask about yet");
-        return;
-    };
+/// Also copies the question, for when there is no browser or the user prefers
+/// another AI.
+fn ai_in_browser(state: &mut TuiState) {
+    let Some(popup) = &mut state.ai else { return };
     let mut out = io::stdout();
-    let _ = out.write_all(ai::clipboard_sequence(&question).as_bytes()).and_then(|()| out.flush());
-    let opened = ai::open_browser(&ai::url(&question));
-    state.log(if opened { "asked AI in the browser" } else { "AI question ready to copy" });
-    state.ai = Some(AiPopup { question, opened });
+    let copy = ai::clipboard_sequence(&popup.question);
+    let _ = out.write_all(copy.as_bytes()).and_then(|()| out.flush());
+    popup.opened = Some(ai::open_browser(&ai::url(&popup.question)));
 }
 
 fn on_key(state: &mut TuiState, k: KeyEvent, commands: &mpsc::Sender<Command>) -> Option<Action> {
     if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
         return Some(Action::Quit);
+    }
+    if state.ai.is_some() && k.code == KeyCode::Char('b') {
+        return Some(Action::AiInBrowser);
     }
     if state.close_popup() {
         return None;
@@ -740,7 +769,7 @@ fn draw_buttons(f: &mut Frame, root: Rect, state: &TuiState) {
             Action::Pause => "Pause",
             Action::Restart => "Restart",
             Action::Report => "Generate Report",
-            Action::AskAi => "Ask AI",
+            Action::AskAi | Action::AiInBrowser => "Ask AI",
             Action::Quit => "Quit",
         };
         let style = if i == state.focus {
@@ -819,25 +848,29 @@ fn popup_area(root: Rect, height: u16) -> Rect {
 }
 
 fn draw_ai(f: &mut Frame, root: Rect, popup: &AiPopup) {
-    let status = if popup.opened {
-        "Opening Google AI Mode in your browser. If that fails, ask any AI this:".green()
-    } else {
-        "No browser available here. Ask any AI this, for example on your phone:".yellow()
+    let mut lines = match &popup.answer {
+        None => vec![Line::from(format!("Asking {}...", ai::PROVIDER).cyan())],
+        Some(Ok(answer)) => vec![Line::from(answer.as_str())],
+        Some(Err(reason)) => vec![
+            Line::from(format!("No answer: {reason}.").yellow()),
+            Line::from("You can ask any other AI this:"),
+            Line::default(),
+            Line::from(popup.question.as_str()),
+        ],
     };
-    let lines = vec![
-        Line::from(status),
-        Line::default(),
-        Line::from(popup.question.as_str()),
-        Line::default(),
-        Line::from("Copied to the clipboard if your terminal allows it. Your target's name and".dark_gray()),
-        Line::from("address are left out. AI answers can be wrong.".dark_gray()),
-    ];
-    let area = popup_area(root, 14);
+    lines.push(Line::default());
+    lines.push(match popup.opened {
+        None => Line::from("b = ask Google AI in the browser · any other key closes".bold()),
+        Some(true) => Line::from("Opening the browser. The question is also copied.".green()),
+        Some(false) => Line::from("No browser here. The question is copied if your terminal allows it.".yellow()),
+    });
+    lines.push(Line::from(
+        "AI can be wrong. Sent: measurements only, not your target's name or address. The service may log them.".dark_gray(),
+    ));
+    let area = popup_area(root, 16);
     f.render_widget(Clear, area);
-    f.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: true }).block(panel("ASK AI (any key to close)")),
-        area,
-    );
+    let title = format!("ASK AI ({})", ai::PROVIDER);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(panel(&title)), area);
 }
 
 fn draw_report(f: &mut Frame, root: Rect, state: &TuiState) {
@@ -1078,15 +1111,40 @@ mod tests {
         assert!(question.contains("HTTP status 503") && question.contains("100 Mbps down"));
         assert!(!question.contains("example.com"), "{question}");
 
-        for opened in [true, false] {
-            s.ai = Some(AiPopup { question: question.clone(), opened });
+        let popup = |answer, opened| Some(AiPopup { question: question.clone(), answer, opened });
+        let long = "word ".repeat(140);
+        for (answer, opened, shown) in [
+            (None, None, "Asking Kilo AI"),
+            (Some(Ok("Restart it.".to_string())), None, "Restart it."),
+            (Some(Ok(long)), Some(true), "Opening the browser"),
+            (Some(Err("busy".to_string())), Some(false), "HTTP status 503"),
+        ] {
+            s.ai = popup(answer, opened);
             for (w, h) in [(140, 50), (80, 24)] {
                 let screen = render(&s, w, h);
-                assert!(screen.contains("ASK AI") && screen.contains("can be wrong"), "{screen}");
+                assert!(screen.contains(shown) && screen.contains("AI can be wrong"), "{screen}");
             }
             render(&s, 5, 2);
             assert_eq!(on_click(&mut s, Rect::new(0, 0, 80, 24), Position::new(0, 1)), None);
             assert!(s.ai.is_none());
         }
+    }
+
+    #[test]
+    fn ai_answers_only_reach_the_popup_that_asked() {
+        let mut s = state();
+        let answer = |q: &str| Update::AiAnswer { question: q.into(), answer: Ok("x".into()) };
+        s.apply(answer("old"));
+        assert!(s.ai.is_none(), "a late answer must not reopen the popup");
+        s.ai = Some(AiPopup { question: "new".into(), answer: None, opened: None });
+        s.apply(answer("old"));
+        assert!(s.ai.as_ref().unwrap().answer.is_none());
+        s.apply(answer("new"));
+        assert!(s.ai.as_ref().unwrap().answer.is_some());
+
+        let (tx, _rx) = mpsc::channel(1);
+        assert_eq!(on_key(&mut s, KeyCode::Char('b').into(), &tx), Some(Action::AiInBrowser));
+        assert_eq!(on_key(&mut s, KeyCode::Char('q').into(), &tx), None);
+        assert!(s.ai.is_none());
     }
 }
