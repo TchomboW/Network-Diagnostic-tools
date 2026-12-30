@@ -97,6 +97,16 @@ impl Engine {
         speed::run(&self.client, c.speed_bytes_down, c.speed_bytes_up, deadline).await
     }
 
+    /// One quick ping of the target in milliseconds, for live graphs.
+    /// `None` = no reply within a second (or the name did not resolve).
+    pub async fn ping_live(&self) -> Option<f64> {
+        let host = normalize_host(&self.cfg.target);
+        let dns = dns::resolve(&host, &self.cache, self.cfg.timeout).await;
+        let ip = dns.ips.iter().find_map(|s| s.parse().ok())?;
+        let rtt = icmp::ping_once(ip, self.cfg.ping_timeout().min(Duration::from_secs(1))).await?;
+        Some(rtt.as_secs_f64() * 1000.0)
+    }
+
     /// Single HTTP check of an arbitrary URL with the configured timeout.
     pub async fn check_url(&self, url: &str) -> HttpReport {
         http::check(&self.client, url, self.cfg.timeout).await
