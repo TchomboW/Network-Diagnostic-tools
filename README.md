@@ -6,11 +6,15 @@ This repo ships **three implementations**:
 
 | Implementation | Role | Status |
 |---|---|---|
-| **Rust engine** (`rust_engine/`, v0.3.0) | ★ primary — the released binary: parallel checks, single static executable, TUI + web + JSON + benchmark mode | released via CI |
+| **Rust engine** (`rust_engine/`, v0.3.1) | ★ primary — the released binary: parallel checks, single static executable, TUI + web + JSON + benchmark mode | released via CI |
 | **Go engine** (`cmd/`, v0.2.0) | full-featured source implementation — same feature set as Rust (parallel, real ICMP + labeled fallback, DNS cache, jitter/loss, JSON, exit codes, web dashboard) | source-maintained |
 | **Python checker** (`network-diagnostic.py`) | minimal fast checker — single file, **stdlib only**, parallel checks, no speed test by design | source-maintained |
 
 The retired v0.1.0 Go original remains in git history and in the [v0.1.0 release](https://github.com/TchomboW/Network-Diagnostic-tools/releases/tag/v0.1.0).
+
+## What's new in v0.3.1
+
+- **Smoother latency graph:** `--tui` now pings the target every second for the latency number and graph, instead of adding one averaged point per full check (every 5 seconds). The graph uses the full panel width, a missed reply shows as `×`, and it pauses during the speed test.
 
 ## What's new in v0.3.0
 
@@ -202,7 +206,7 @@ Internal `--bench 5` breakdown (ms): ping avg 26–58, DNS 0 (cached), TCP 9–1
 # Rust engine (primary)
 cd rust_engine
 cargo build --release            # native → target/release/network_tool
-cargo test                       # 42 tests, loopback-only (no internet needed)
+cargo test                       # 43 tests, loopback-only (no internet needed)
 cargo clippy --all-targets       # must be warning-free
 
 # Portable Windows .exe from macOS/Linux (needs: brew/apt mingw-w64 + rustup target add x86_64-pc-windows-gnu)
@@ -251,7 +255,7 @@ Network-Diagnostic-tools/
 ## Testing
 
 ```bash
-cd rust_engine && cargo test && cargo clippy --all-targets   # 42 tests + lint gate
+cd rust_engine && cargo test && cargo clippy --all-targets   # 43 tests + lint gate
 cargo test -- --ignored                                        # live-internet test (optional)
 
 cd utils && go test -race ./...                                # Go DNS cache suite (race-clean)

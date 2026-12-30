@@ -1,4 +1,4 @@
-# network_tool — Rust engine v0.3.0
+# network_tool — Rust engine v0.3.1
 
 Fast, portable network diagnostics as a **single static binary**: real ICMP ping
 (loss/jitter), DNS with TTL cache, TCP connectivity, HTTP TTFB, Cloudflare speed
@@ -10,7 +10,7 @@ an honest, machine-readable report.
 
 ```bash
 cargo build --release          # → target/release/network_tool
-cargo test                     # 42 loopback-only tests (no internet needed)
+cargo test                     # 43 loopback-only tests (no internet needed)
 cargo clippy --all-targets     # lint gate: must stay warning-free
 
 ./target/release/network_tool -t example.com          # one-shot
