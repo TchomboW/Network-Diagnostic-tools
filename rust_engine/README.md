@@ -10,7 +10,7 @@ an honest, machine-readable report.
 
 ```bash
 cargo build --release          # → target/release/network_tool
-cargo test                     # 35 loopback-only tests (no internet needed)
+cargo test                     # 42 loopback-only tests (no internet needed)
 cargo clippy --all-targets     # lint gate: must stay warning-free
 
 ./target/release/network_tool -t example.com          # one-shot

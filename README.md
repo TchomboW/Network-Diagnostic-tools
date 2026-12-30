@@ -12,6 +12,35 @@ This repo ships **three implementations**:
 
 The retired v0.1.0 Go original remains in git history and in the [v0.1.0 release](https://github.com/TchomboW/Network-Diagnostic-tools/releases/tag/v0.1.0).
 
+## What's new (since v0.2.0)
+
+> On the source branch only. The v0.2.0 downloads below do not include these changes yet; [build from source](#build-from-source) to get them.
+
+**New: classic terminal dashboard** — `--tui` now has the layout of the original Go dashboard (April 2026), running on the Rust engine.
+
+- Button bar (Pause, Restart, Generate Report, Quit) that works with the mouse or Tab + Enter
+- Panels for latency, jitter, packet loss, TCP, DNS, HTTP TTFB, download, upload, Zscaler and baseline speed
+- Error samples, potential issues, recommendations and an event log
+- The first good speed test becomes the **baseline**; a later result below 75 % of it is reported as an issue
+- Compact layout for terminals shorter than 37 lines
+
+**Improvements**
+
+- New `--speed-interval` option: the dashboard repeats the speed test every 5 minutes by default instead of on every refresh, which uses far less data
+- `r` runs every check immediately, even while paused
+- A target that does not answer shows `NO REPLY` instead of a 0 ms latency
+
+**Bug fixes**
+
+- **False packet loss in the dashboard:** the speed test ran at the same time as the pings and could make a healthy connection look lossy. It now runs after them.
+- **Frozen dashboard:** a stalled speed test could stop all updates for up to 2 minutes. It now gives up after 10 seconds per direction, and the header shows the elapsed time.
+
+**Known limitations**
+
+- The default single run, `--watch` and `--web` still run the speed test alongside the pings. Add `--no-speed` for accurate loss numbers.
+- The Zscaler panel times the response of `www.zscaler.com`; it does not test a Zscaler tunnel or client.
+- On connections slower than about 6 Mbps the dashboard's download test can time out. Use a smaller test, e.g. `--speed-bytes 1000000`.
+
 ## Download — Windows 11 (no installation)
 
 Single static `.exe`. Download, double-click (or run in Terminal). No runtime, no installer, no DLLs — the C runtime is linked in.
@@ -79,6 +108,24 @@ $ network_tool -t cloudflare.com
         total 6.26 s wall (checks ran in parallel)
 ```
 
+### Terminal dashboard
+
+```bash
+network_tool --tui                         # full dashboard
+network_tool --tui -t example.com          # another target
+network_tool --tui --no-speed              # no bandwidth test
+network_tool --tui --speed-interval 1m     # speed test every minute
+```
+
+| Key | Action |
+|---|---|
+| `p` | pause / resume |
+| `r` | run every check now |
+| `R` | restart the session and measure a new baseline |
+| `g` | show the report |
+| `q` | quit |
+| Tab / arrows + Enter, or mouse | use the buttons |
+
 ### Web dashboard API
 
 The Rust dashboard is **fully self-contained** (no CDN, works offline):
@@ -135,7 +182,7 @@ The table below compares the **retired v0.1.0 Go original** with the Rust engine
 | Jitter / loss | Not computed in CLI path | RFC 3550-style jitter + loss % on every run |
 | DNS | Resolved every time | **TTL cache** (60 s) with hit/miss stats |
 | Speed test | Blocks until done, no deadline | Streamed counting + hard deadline — a stalled link can't hang a run |
-| TUI | Promised, never shipped | **Shipped** (ratatui): live panels, sparklines, event log, pause/run-now |
+| TUI | Promised, never shipped | **Shipped** (ratatui): metric panels, speed baseline, recommendations, report, event log |
 | Web UI | htmx + Chart.js from CDN | **Zero dependencies**, offline-capable, plus report/history APIs |
 | Machine-readable output | None | `--json` (pretty or NDJSON) + exit codes |
 | Benchmarking | None | `--bench N` with min/avg/p95/max table |
@@ -157,7 +204,7 @@ Internal `--bench 5` breakdown (ms): ping avg 26–58, DNS 0 (cached), TCP 9–1
 # Rust engine (primary)
 cd rust_engine
 cargo build --release            # native → target/release/network_tool
-cargo test                       # 35 tests, loopback-only (no internet needed)
+cargo test                       # 42 tests, loopback-only (no internet needed)
 cargo clippy --all-targets       # must be warning-free
 
 # Portable Windows .exe from macOS/Linux (needs: brew/apt mingw-w64 + rustup target add x86_64-pc-windows-gnu)
@@ -206,7 +253,7 @@ Network-Diagnostic-tools/
 ## Testing
 
 ```bash
-cd rust_engine && cargo test && cargo clippy --all-targets   # 35 tests + lint gate
+cd rust_engine && cargo test && cargo clippy --all-targets   # 42 tests + lint gate
 cargo test -- --ignored                                        # live-internet test (optional)
 
 cd utils && go test -race ./...                                # Go DNS cache suite (race-clean)
