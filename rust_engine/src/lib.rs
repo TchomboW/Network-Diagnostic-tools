@@ -10,6 +10,7 @@
 //!   (the Go original's UDP fallback measured local syscall time, not RTT).
 //! - No CDN dependencies anywhere: the web UI is fully embedded.
 
+pub mod ai;
 pub mod bench;
 pub mod config;
 pub mod dns;

@@ -26,6 +26,7 @@ ratatui = "0.29"
 ping = { version = "0.10", features = ["tokio"] }
 futures-util = "0.3"
 bytes = "1"
+base64 = "0.22"
 
 [profile.release]
 opt-level = 3

@@ -14,6 +14,8 @@ The retired v0.1.0 Go original remains in git history and in the [v0.1.0 release
 
 ## Unreleased
 
+**New: Ask AI** — press `a` in `--tui` to open Google AI Mode in your browser with the results filled in as a question. No key or local model needed. The question is also shown and copied, so you can paste it into any AI (for example over SSH). It contains measurements and findings, never the target's name or address.
+
 **More accurate issues and recommendations** (Rust and Go engines)
 
 - One cause gives one issue: a name that does not resolve no longer also reports ping, TCP and HTTP failures
@@ -87,7 +89,7 @@ network_tool [OPTIONS]
 Modes (pick one):
   (default)            one diagnostic run, then exit
   --watch              keep running every --interval (or --duration Ns then exit)
-  --tui                interactive terminal dashboard (p pause · r run now · R restart · g report · q quit)
+  --tui                interactive terminal dashboard (p pause · r run now · R restart · g report · a ask AI · q quit)
   --web [--port P]     browser dashboard at http://localhost:P (default 8080)
   --bench N            run N full diagnostics, print min/avg/p95/max timing table
 
@@ -139,6 +141,7 @@ network_tool --tui --speed-interval 1m     # speed test every minute
 | `r` | run every check now |
 | `R` | restart the session and measure a new baseline |
 | `g` | show the report |
+| `a` | ask an AI about the results in your browser |
 | `q` | quit |
 | Tab / arrows + Enter, or mouse | use the buttons |
 

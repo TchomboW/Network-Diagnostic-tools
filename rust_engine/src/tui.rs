@@ -7,9 +7,10 @@
 //! false packet loss.
 //!
 //! Keys: p = pause/resume, r = run everything now, R = restart session,
-//! g = report, q = quit. Buttons also work with the mouse or Tab + Enter.
+//! g = report, a = ask an AI, q = quit. Buttons also work with the mouse or Tab + Enter.
 
 use crate::{
+    ai,
     engine::{Engine, EngineConfig},
     icmp,
     issues::{self, JITTER_WARN_MS, LATENCY_WARN_MS, LOSS_WARN_PCT},
@@ -30,7 +31,7 @@ use ratatui::{
     Frame, Terminal,
 };
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -78,10 +79,12 @@ enum Action {
     Pause,
     Restart,
     Report,
+    AskAi,
     Quit,
 }
 
-const BUTTONS: [Action; 4] = [Action::Pause, Action::Restart, Action::Report, Action::Quit];
+const BUTTONS: [Action; 5] =
+    [Action::Pause, Action::Restart, Action::Report, Action::AskAi, Action::Quit];
 
 #[derive(Default)]
 struct TuiState {
@@ -101,6 +104,14 @@ struct TuiState {
     paused: bool,
     focus: usize,
     show_report: bool,
+    /// The "Ask AI" popup while it is open.
+    ai: Option<AiPopup>,
+}
+
+struct AiPopup {
+    question: String,
+    /// Whether a browser was started with the question.
+    opened: bool,
 }
 
 fn push_capped<T>(q: &mut VecDeque<T>, v: T, cap: usize) {
@@ -212,6 +223,19 @@ impl TuiState {
             (Some(r), Some(ping)) => issues::detect(&Report { ping, ..r.clone() }),
             _ => vec![],
         }
+    }
+
+    /// The question for an AI about the current results, once there are any.
+    fn ai_question(&self) -> Option<String> {
+        let report = Report { ping: self.ping()?, ..self.latest.clone()? };
+        let speed = self.speed.as_ref().filter(|s| s.error.is_none());
+        Some(ai::question(&report, &self.issues(), speed.map(|s| (s.download_mbps, s.upload_mbps))))
+    }
+
+    /// Closes an open popup; false when there was none.
+    fn close_popup(&mut self) -> bool {
+        let report = std::mem::take(&mut self.show_report);
+        self.ai.take().is_some() || report
     }
 
     /// Check issues plus the dashboard-only ones (speed, baseline, Zscaler).
@@ -426,6 +450,7 @@ async fn event_loop(
         match action {
             Some(Action::Quit) => return Ok(()),
             Some(Action::Report) => state.show_report = true,
+            Some(Action::AskAi) => ask_ai(state),
             Some(Action::Pause) => {
                 state.paused = !state.paused;
                 paused.store(state.paused, Ordering::Relaxed);
@@ -441,12 +466,25 @@ async fn event_loop(
     }
 }
 
+/// Opens the question in the browser. It is shown and copied as well, for when
+/// there is no browser, no internet, or the user prefers another AI.
+fn ask_ai(state: &mut TuiState) {
+    let Some(question) = state.ai_question() else {
+        state.log("no results to ask about yet");
+        return;
+    };
+    let mut out = io::stdout();
+    let _ = out.write_all(ai::clipboard_sequence(&question).as_bytes()).and_then(|()| out.flush());
+    let opened = ai::open_browser(&ai::url(&question));
+    state.log(if opened { "asked AI in the browser" } else { "AI question ready to copy" });
+    state.ai = Some(AiPopup { question, opened });
+}
+
 fn on_key(state: &mut TuiState, k: KeyEvent, commands: &mpsc::Sender<Command>) -> Option<Action> {
     if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
         return Some(Action::Quit);
     }
-    if state.show_report {
-        state.show_report = false;
+    if state.close_popup() {
         return None;
     }
     match k.code {
@@ -454,6 +492,7 @@ fn on_key(state: &mut TuiState, k: KeyEvent, commands: &mpsc::Sender<Command>) -
         KeyCode::Char('p') => return Some(Action::Pause),
         KeyCode::Char('R') => return Some(Action::Restart),
         KeyCode::Char('g') => return Some(Action::Report),
+        KeyCode::Char('a') => return Some(Action::AskAi),
         KeyCode::Enter | KeyCode::Char(' ') => return Some(BUTTONS[state.focus]),
         KeyCode::Tab | KeyCode::Right => state.focus = (state.focus + 1) % BUTTONS.len(),
         KeyCode::BackTab | KeyCode::Left => {
@@ -469,8 +508,7 @@ fn on_key(state: &mut TuiState, k: KeyEvent, commands: &mpsc::Sender<Command>) -
 }
 
 fn on_click(state: &mut TuiState, root: Rect, at: Position) -> Option<Action> {
-    if state.show_report {
-        state.show_report = false;
+    if state.close_popup() {
         return None;
     }
     let i = button_rects(root).iter().position(|r| r.contains(at))?;
@@ -481,9 +519,9 @@ fn on_click(state: &mut TuiState, root: Rect, at: Position) -> Option<Action> {
 // ---- drawing ---------------------------------------------------------------
 
 /// The button bar is always the second row of the screen.
-fn button_rects(root: Rect) -> [Rect; 4] {
+fn button_rects(root: Rect) -> [Rect; 5] {
     let row = Rect { y: root.y + 1, height: 1, ..root }.intersection(root);
-    Layout::horizontal([Constraint::Fill(1); 4]).spacing(1).areas(row)
+    Layout::horizontal([Constraint::Fill(1); 5]).spacing(1).areas(row)
 }
 
 fn color_for(v: f64, warn: f64) -> Color {
@@ -667,11 +705,14 @@ fn draw(f: &mut Frame, state: &TuiState) {
         log,
     );
 
-    let hint = " p pause · r run now · R restart · g report · q quit · Tab/Enter or mouse for buttons";
+    let hint = " p pause · r run now · R restart · g report · a ask AI · q quit · Tab/Enter or mouse";
     f.render_widget(Paragraph::new(hint).dim(), footer);
 
     if state.show_report {
         draw_report(f, root, state);
+    }
+    if let Some(popup) = &state.ai {
+        draw_ai(f, root, popup);
     }
 }
 
@@ -699,6 +740,7 @@ fn draw_buttons(f: &mut Frame, root: Rect, state: &TuiState) {
             Action::Pause => "Pause",
             Action::Restart => "Restart",
             Action::Report => "Generate Report",
+            Action::AskAi => "Ask AI",
             Action::Quit => "Quit",
         };
         let style = if i == state.focus {
@@ -766,6 +808,38 @@ fn draw_findings(f: &mut Frame, issues_area: Rect, advice_area: Rect, state: &Tu
     f.render_widget(Paragraph::new(todo).wrap(wrap).block(panel("RECOMMENDATIONS")), advice_area);
 }
 
+fn popup_area(root: Rect, height: u16) -> Rect {
+    let (width, height) = (root.width.min(84), root.height.min(height));
+    Rect {
+        x: root.x + (root.width - width) / 2,
+        y: root.y + (root.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+fn draw_ai(f: &mut Frame, root: Rect, popup: &AiPopup) {
+    let status = if popup.opened {
+        "Opening Google AI Mode in your browser. If that fails, ask any AI this:".green()
+    } else {
+        "No browser available here. Ask any AI this, for example on your phone:".yellow()
+    };
+    let lines = vec![
+        Line::from(status),
+        Line::default(),
+        Line::from(popup.question.as_str()),
+        Line::default(),
+        Line::from("Copied to the clipboard if your terminal allows it. Your target's name and".dark_gray()),
+        Line::from("address are left out. AI answers can be wrong.".dark_gray()),
+    ];
+    let area = popup_area(root, 14);
+    f.render_widget(Clear, area);
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(panel("ASK AI (any key to close)")),
+        area,
+    );
+}
+
 fn draw_report(f: &mut Frame, root: Rect, state: &TuiState) {
     let mut lines = vec![Line::from(format!("Target: {}", state.target))];
     match &state.latest {
@@ -786,14 +860,7 @@ fn draw_report(f: &mut Frame, root: Rect, state: &TuiState) {
     lines.extend(issues.iter().map(|i| Line::from(format!("Issue: {}", i.message).yellow())));
     lines.extend(state.errors.iter().map(|e| Line::from(format!("Error: {e}").red())));
 
-    let width = root.width.min(84);
-    let height = root.height.min(lines.len() as u16 + 2);
-    let area = Rect {
-        x: root.x + (root.width - width) / 2,
-        y: root.y + (root.height - height) / 2,
-        width,
-        height,
-    };
+    let area = popup_area(root, lines.len() as u16 + 2);
     f.render_widget(Clear, area);
     f.render_widget(Paragraph::new(lines).block(panel("REPORT (any key to close)")), area);
 }
@@ -844,8 +911,8 @@ mod tests {
         t.backend().to_string()
     }
 
-    const SECTIONS: [&str; 19] = [
-        "Pause", "Restart", "Generate Report", "Quit", "LATENCY", "JITTER", "PACKET LOSS", "TCP (443)",
+    const SECTIONS: [&str; 20] = [
+        "Pause", "Restart", "Generate Report", "Ask AI", "Quit", "LATENCY", "JITTER", "PACKET LOSS", "TCP (443)",
         "DNS RESOLUTION", "HTTP TTFB", "DOWNLOAD", "UPLOAD", "ZSCALER", "BASELINE", "ERROR SAMPLES",
         "POTENTIAL ISSUES", "RECOMMENDATIONS", "Event Log", "192.0.2.1",
     ];
@@ -997,5 +1064,29 @@ mod tests {
         r.http.error = Some("no such host".into());
         s.apply(Update::Checks(Box::new(r)));
         assert_eq!(s.errors.len(), 1);
+    }
+
+    #[test]
+    fn ai_popup_shows_the_question_and_closes_on_click() {
+        let mut s = state();
+        assert!(s.ai_question().is_none(), "nothing to ask before the first check");
+        let mut r = report();
+        r.http.status = 503;
+        s.apply(Update::Checks(Box::new(r)));
+        s.apply(Update::Speed(speed(100.0, 50.0)));
+        let question = s.ai_question().unwrap();
+        assert!(question.contains("HTTP status 503") && question.contains("100 Mbps down"));
+        assert!(!question.contains("example.com"), "{question}");
+
+        for opened in [true, false] {
+            s.ai = Some(AiPopup { question: question.clone(), opened });
+            for (w, h) in [(140, 50), (80, 24)] {
+                let screen = render(&s, w, h);
+                assert!(screen.contains("ASK AI") && screen.contains("can be wrong"), "{screen}");
+            }
+            render(&s, 5, 2);
+            assert_eq!(on_click(&mut s, Rect::new(0, 0, 80, 24), Position::new(0, 1)), None);
+            assert!(s.ai.is_none());
+        }
     }
 }
