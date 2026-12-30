@@ -42,6 +42,8 @@ const ERROR_CAP: usize = 3;
 const BASELINE_WARN_RATIO: f64 = 0.75;
 const ZSCALER_URL: &str = "https://www.zscaler.com/";
 const ZSCALER_WARN_MS: f64 = 2000.0;
+/// Pace of the live latency graph, independent of the full checks.
+const LIVE_PING_INTERVAL: Duration = Duration::from_secs(1);
 const ZSCALER_INTERVAL: Duration = Duration::from_secs(60);
 /// Per direction. Checks wait for the speed test, so a stalled one must give
 /// up quickly or the dashboard looks frozen.
@@ -51,6 +53,8 @@ const FULL_HEIGHT: u16 = 37;
 
 /// Producer -> UI.
 enum Update {
+    /// One live latency sample; `None` = no reply.
+    Ping(Option<f64>),
     ChecksStarted,
     Checks(Box<Report>),
     SpeedStarted,
@@ -83,7 +87,8 @@ struct TuiState {
     /// First successful speed test of the session (down, up) in Mbps.
     baseline: Option<(f64, f64)>,
     zscaler_ms: Option<f64>,
-    avg_history: VecDeque<f64>,
+    /// Live latency samples, oldest first; `None` = no reply.
+    pings: VecDeque<Option<f64>>,
     errors: VecDeque<String>,
     logs: VecDeque<String>,
     activity: Option<(&'static str, Instant)>,
@@ -121,6 +126,7 @@ impl TuiState {
 
     fn apply(&mut self, u: Update) {
         match u {
+            Update::Ping(ms) => push_capped(&mut self.pings, ms, HISTORY_CAP),
             Update::ChecksStarted => self.activity = Some(("CHECKING", Instant::now())),
             Update::SpeedStarted => self.activity = Some(("SPEED TEST", Instant::now())),
             Update::Checks(r) => {
@@ -134,9 +140,6 @@ impl TuiState {
                     if let Some(e) = e {
                         self.error(format!("{name}: {e}"));
                     }
-                }
-                if r.ping.received > 0 {
-                    push_capped(&mut self.avg_history, r.ping.avg_ms, HISTORY_CAP);
                 }
                 let outcome = if r.issue_detected { r.issue_summary.as_str() } else { "OK" };
                 self.log(format!("{} checked in {:.0} ms: {outcome}", r.host, r.run_ms));
@@ -231,7 +234,9 @@ pub async fn run(cfg: EngineConfig, interval: Duration, speed_interval: Duration
     let (input_tx, mut input_rx) = mpsc::channel::<Event>(32);
 
     let schedule = Schedule { interval, speed_interval, speed_enabled };
-    tokio::spawn(produce(engine, schedule, paused.clone(), update_tx, command_rx));
+    let speed_running = Arc::new(AtomicBool::new(false));
+    tokio::spawn(live_pings(engine.clone(), paused.clone(), speed_running.clone(), update_tx.clone()));
+    tokio::spawn(produce(engine, schedule, paused.clone(), speed_running, update_tx, command_rx));
 
     // ratatui's panic hook restores the screen, then calls this one.
     let previous_hook = std::panic::take_hook();
@@ -284,11 +289,35 @@ struct Schedule {
     speed_enabled: bool,
 }
 
+/// Feeds the latency graph. Skips the speed test, which would distort it.
+async fn live_pings(
+    engine: Engine,
+    paused: Arc<AtomicBool>,
+    speed_running: Arc<AtomicBool>,
+    tx: mpsc::Sender<Update>,
+) {
+    let mut ticker = tokio::time::interval(LIVE_PING_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let suspended = || paused.load(Ordering::Relaxed) || speed_running.load(Ordering::Relaxed);
+    loop {
+        ticker.tick().await;
+        if suspended() {
+            continue;
+        }
+        let ms = engine.ping_live().await;
+        // Drop a sample that overlapped the start of a speed test.
+        if !suspended() && tx.send(Update::Ping(ms)).await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Runs the checks one group after another so they never disturb each other.
 async fn produce(
     engine: Engine,
     schedule: Schedule,
     paused: Arc<AtomicBool>,
+    speed_running: Arc<AtomicBool>,
     tx: mpsc::Sender<Update>,
     mut commands: mpsc::Receiver<Command>,
 ) {
@@ -321,7 +350,10 @@ async fn produce(
         }
         if schedule.speed_enabled && (forced || due(last_speed, schedule.speed_interval)) {
             let _ = tx.send(Update::SpeedStarted).await;
-            let _ = tx.send(Update::Speed(engine.run_speed(SPEED_DEADLINE).await)).await;
+            speed_running.store(true, Ordering::Relaxed);
+            let result = engine.run_speed(SPEED_DEADLINE).await;
+            speed_running.store(false, Ordering::Relaxed);
+            let _ = tx.send(Update::Speed(result)).await;
             last_speed = Some(Instant::now());
         }
     }
@@ -432,14 +464,18 @@ fn bar(value: f64, max: f64) -> String {
 }
 
 /// The newest `width` samples as block characters, scaled to their maximum.
-fn sparkline(history: &VecDeque<f64>, width: usize) -> String {
+/// A missing reply shows as `×`.
+fn sparkline(history: &VecDeque<Option<f64>>, width: usize) -> String {
     const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let recent = history.iter().skip(history.len().saturating_sub(width));
-    let max = recent.clone().copied().fold(f64::MIN_POSITIVE, f64::max);
-    recent.map(|v| LEVELS[((v / max * 7.0).round() as usize).min(7)]).collect()
+    let max = recent.clone().copied().flatten().fold(f64::MIN_POSITIVE, f64::max);
+    recent
+        .map(|v| v.map_or('×', |v| LEVELS[((v / max * 7.0).round() as usize).min(7)]))
+        .collect()
 }
 
-fn metrics(state: &TuiState) -> [(&'static str, Line<'static>); 10] {
+/// `graph` = width of the latency graph in characters.
+fn metrics(state: &TuiState, graph: usize) -> [(&'static str, Line<'static>); 10] {
     let na = || Line::from("N/A".dark_gray());
     let value = |text: String, color: Color, detail: String| {
         Line::from(vec![Span::from(text).fg(color).bold(), Span::from(format!("  {detail}"))])
@@ -452,10 +488,13 @@ fn metrics(state: &TuiState) -> [(&'static str, Line<'static>); 10] {
     if let Some(r) = &state.latest {
         let p = &r.ping;
         if p.received > 0 {
+            // Newest live reply; the last full check until one arrives.
+            let now = state.pings.back().copied().flatten().unwrap_or(p.avg_ms);
             latency = value(
-                format!("{:.1} ms", p.avg_ms),
-                color_for(p.avg_ms, LATENCY_WARN_MS),
-                format!("{}  {:.1}-{:.1} {}", sparkline(&state.avg_history, 16), p.min_ms, p.max_ms, p.method),
+                // Fixed width, so the graph does not jitter sideways.
+                format!("{now:>5.1} ms"),
+                color_for(now, LATENCY_WARN_MS),
+                format!("{:<graph$}  {:.1}-{:.1} {}", sparkline(&state.pings, graph), p.min_ms, p.max_ms, p.method),
             );
             jitter = value(
                 format!("{:.1} ms", p.jitter_ms),
@@ -626,7 +665,10 @@ fn draw_buttons(f: &mut Frame, root: Rect, state: &TuiState) {
 }
 
 fn draw_grid(f: &mut Frame, area: Rect, state: &TuiState, full: bool) {
-    let cells = metrics(state);
+    // Leaves room for the value, the range and (compact) the label.
+    let half = area.width as usize / 2;
+    let graph = half.saturating_sub(if full { 30 } else { 27 }).clamp(8, HISTORY_CAP);
+    let cells = metrics(state, graph);
     let block = panel("METRICS");
     let inner = if full { area } else { block.inner(area) };
     if !full {
@@ -681,7 +723,7 @@ fn draw_report(f: &mut Frame, root: Rect, state: &TuiState) {
         None => lines.push(Line::from("No results yet.")),
     }
     lines.push(Line::default());
-    for (label, value) in metrics(state) {
+    for (label, value) in metrics(state, 24) {
         let mut line = Line::from(format!("{label:<15}").bold());
         line.spans.extend(value.spans);
         lines.push(line);
@@ -840,6 +882,20 @@ mod tests {
         r.ping.loss_pct = 100.0;
         s.apply(Update::Checks(Box::new(r)));
         assert!(render(&s, 140, 50).contains("NO REPLY"));
-        assert!(s.avg_history.is_empty());
+    }
+
+    #[test]
+    fn live_pings_move_the_latency_graph_between_checks() {
+        let mut s = state();
+        s.apply(Update::Checks(Box::new(report())));
+        for ms in [Some(10.0), None, Some(80.0)] {
+            s.apply(Update::Ping(ms));
+        }
+        assert_eq!(sparkline(&s.pings, 8), "▂×█");
+        assert_eq!(sparkline(&s.pings, 2), "×█");
+        for (w, h) in [(140, 50), (80, 24)] {
+            let screen = render(&s, w, h);
+            assert!(screen.contains("80.0 ms") && screen.contains("▂×█"), "{screen}");
+        }
     }
 }
