@@ -6,15 +6,13 @@ This repo ships **three implementations**:
 
 | Implementation | Role | Status |
 |---|---|---|
-| **Rust engine** (`rust_engine/`, v0.2.0) | ★ primary — the released binary: parallel checks, single static executable, TUI + web + JSON + benchmark mode | released via CI |
+| **Rust engine** (`rust_engine/`, v0.3.0) | ★ primary — the released binary: parallel checks, single static executable, TUI + web + JSON + benchmark mode | released via CI |
 | **Go engine** (`cmd/`, v0.2.0) | full-featured source implementation — same feature set as Rust (parallel, real ICMP + labeled fallback, DNS cache, jitter/loss, JSON, exit codes, web dashboard) | source-maintained |
 | **Python checker** (`network-diagnostic.py`) | minimal fast checker — single file, **stdlib only**, parallel checks, no speed test by design | source-maintained |
 
 The retired v0.1.0 Go original remains in git history and in the [v0.1.0 release](https://github.com/TchomboW/Network-Diagnostic-tools/releases/tag/v0.1.0).
 
-## What's new (since v0.2.0)
-
-> On the source branch only. The v0.2.0 downloads below do not include these changes yet; [build from source](#build-from-source) to get them.
+## What's new in v0.3.0
 
 **New: classic terminal dashboard** — `--tui` now has the layout of the original Go dashboard (April 2026), running on the Rust engine.
 

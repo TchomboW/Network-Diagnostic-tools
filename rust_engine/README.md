@@ -1,4 +1,4 @@
-# network_tool — Rust engine v0.2.0
+# network_tool — Rust engine v0.3.0
 
 Fast, portable network diagnostics as a **single static binary**: real ICMP ping
 (loss/jitter), DNS with TTL cache, TCP connectivity, HTTP TTFB, Cloudflare speed
