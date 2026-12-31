@@ -7,7 +7,7 @@ This repo ships **three implementations**:
 | Implementation | Role | Status |
 |---|---|---|
 | **Rust engine** (`rust_engine/`, v0.3.1) | ★ primary — the released binary: parallel checks, single static executable, TUI + web + JSON + benchmark mode | released via CI |
-| **Go engine** (`cmd/`, v0.2.0) | source implementation with the same core checks as Rust, but without fault location, outage history and Ask AI (parallel, real ICMP + labeled fallback, DNS cache, jitter/loss, JSON, exit codes, web dashboard) | source-maintained |
+| **Go engine** (`cmd/`, v0.2.0) | source implementation with the same core checks as Rust, but without fault location, the Wi-Fi/Ethernet label, outage history and Ask AI (parallel, real ICMP + labeled fallback, DNS cache, jitter/loss, JSON, exit codes, web dashboard) | source-maintained |
 | **Python checker** (`network-diagnostic.py`) | minimal fast checker — single file, **stdlib only**, parallel checks, no speed test by design | source-maintained |
 
 The retired v0.1.0 Go original remains in git history and in the [v0.1.0 release](https://github.com/TchomboW/Network-Diagnostic-tools/releases/tag/v0.1.0).
@@ -169,7 +169,7 @@ You > Router 1 ms > Internet DOWN > Target DOWN   Fault: your provider or modem
 
 | Router | Internet | Target | Fault |
 |---|---|---|---|
-| no answer | no answer | no answer | your Wi-Fi or router (`your cable or router` on Ethernet) |
+| no answer | no answer | no answer | your Wi-Fi or router (on a cable: [your cable or router](#wi-fi-or-ethernet)) |
 | answers | no answer | no answer | your provider or modem |
 | never answered | no answer | no answer | your router or provider (cannot be told apart) |
 | any | answers | no answer | only the target, or its DNS name |
@@ -181,10 +181,35 @@ You > Router 1 ms > Internet DOWN > Target DOWN   Fault: your provider or modem
 
 #### Wi-Fi or Ethernet?
 
-The header names the connection that the IPv4 default route uses: `Wi-Fi`, `Ethernet`, `Mobile`, `VPN` or `Other` (e.g. a bridge), with its system name.
+Every mode shows which connection is being tested:
 
-- If Wi-Fi and a cable are both connected, only the one in use is shown.
-- It is read again with every check. Some VPNs leave the default route alone; then the connection below the VPN is shown.
+```
+Network Monitoring Dashboard  example.com  Ethernet (enp0s31f6)  LIVE
+```
+
+| Where | What you see |
+|---|---|
+| `--tui` | in the header and the report (`g`); a change is logged: `network changed: Ethernet (eth0) -> Wi-Fi (wlan0)` |
+| single run, `--watch` | `[NET  ] Ethernet (eth0)`, or `no connection found` |
+| `--web` | in the top bar |
+| `--json`, `/api/report` | `"network": {"kind": "ethernet", "name": "eth0"}`, or `null` without a connection |
+
+`kind` is `wifi`, `ethernet`, `mobile`, `vpn` or `other` (e.g. a bridge). `name` is what the system calls the connection.
+
+Faults at your end are worded to match:
+
+| Connection | Fault | Advice when the router cannot be reached |
+|---|---|---|
+| Wi-Fi | your Wi-Fi or router | check that the Wi-Fi is connected, then restart the router |
+| Ethernet | your cable or router | check that the cable is plugged in at both ends, then restart the router |
+| Mobile | your mobile connection | check the Wi-Fi or cable, then restart the router |
+| other or unknown | your Wi-Fi, cable or router | check the Wi-Fi or cable, then restart the router |
+
+- The connection is the one the IPv4 default route uses. If Wi-Fi and a cable are both connected, only the one in use is shown.
+- It is read again with every check.
+- An unplugged cable takes the default route away, so `--tui` words the fault for the last known connection.
+- Some VPNs leave the default route alone; then the connection below the VPN is shown.
+- The Wi-Fi network name (SSID) and signal strength are not shown.
 
 #### Outage history
 
@@ -234,7 +259,7 @@ The Rust dashboard is **fully self-contained** (no CDN, works offline):
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/api/metrics` | GET | Flat metrics (schema-compatible with the Go dashboard) |
-| `/api/report` | GET | Full structured report |
+| `/api/report` | GET | Full structured report, including the connection in use (`network`) |
 | `/api/history?n=60` | GET | Recent runs for charts |
 | `/api/set-target` | POST | Change target (`{"target":"…"}`), triggers immediate run |
 | `/api/toggle-pause` | POST | Pause/resume monitoring (optionally `{"pause":true/false}`) |
