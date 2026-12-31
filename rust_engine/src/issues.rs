@@ -33,6 +33,7 @@ pub fn slow_advice(place: Place, link: Option<LinkKind>) -> Option<&'static str>
         Place::Local => Some(match link {
             Some(LinkKind::Wifi) => "It starts at your end: move closer to the Wi-Fi or use a cable, then restart the router.",
             Some(LinkKind::Ethernet) => "It starts at your end: try another cable or router port, then restart the router.",
+            Some(LinkKind::Mobile) => "It starts at your end: find a place with better reception, or use Wi-Fi or a cable.",
             _ => "It starts at your end: check the Wi-Fi or cable, then restart the router.",
         }),
         Place::Provider => Some("Your own network is fine: restart the modem. If it stays, show your provider the history (h)."),
@@ -50,6 +51,7 @@ pub fn fault(place: Place, target: &str, link: Option<LinkKind>) -> Issue {
             match link {
                 Some(LinkKind::Wifi) => "Your router cannot be reached: check that the Wi-Fi is connected, then restart the router.",
                 Some(LinkKind::Ethernet) => "Your router cannot be reached: check that the cable is plugged in at both ends, then restart the router.",
+                Some(LinkKind::Mobile) => "The mobile connection does not work: check the signal and mobile data, then reconnect.",
                 _ => "Your router cannot be reached: check the Wi-Fi or cable, then restart the router.",
             },
         ),
@@ -305,6 +307,8 @@ mod tests {
         let (wifi, lan) = (text(Some(LinkKind::Wifi)), text(Some(LinkKind::Ethernet)));
         assert!(wifi.contains("your Wi-Fi or router") && !wifi.contains("another cable"), "{wifi}");
         assert!(lan.contains("your cable or router") && !lan.contains("Wi-Fi"), "{lan}");
+        let mobile = text(Some(LinkKind::Mobile));
+        assert!(mobile.contains("your mobile connection") && !mobile.contains("router"), "{mobile}");
         assert!(text(None).contains("your Wi-Fi, cable or router"));
     }
 

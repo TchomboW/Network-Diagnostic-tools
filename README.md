@@ -202,7 +202,7 @@ Faults at your end are worded to match:
 |---|---|---|
 | Wi-Fi | your Wi-Fi or router | check that the Wi-Fi is connected, then restart the router |
 | Ethernet | your cable or router | check that the cable is plugged in at both ends, then restart the router |
-| Mobile | your mobile connection | check the Wi-Fi or cable, then restart the router |
+| Mobile | your mobile connection | check the signal and mobile data, then reconnect |
 | other or unknown | your Wi-Fi, cable or router | check the Wi-Fi or cable, then restart the router |
 
 - The connection is the one the IPv4 default route uses. If Wi-Fi and a cable are both connected, only the one in use is shown.
@@ -374,6 +374,7 @@ Network-Diagnostic-tools/
 ├── go.mod  go.sum                  # Go module graph (cmd + nested modules)
 ├── .github/workflows/
 │   ├── release.yml                 # tag-triggered Rust release builds (all platforms)
+│   ├── rust.yml                    # Rust lint, tests and a real run on Linux, Windows and macOS
 │   └── go.yml                      # Go build/vet/race-test + Python syntax gate
 ├── Makefile                        # rust-* / go-* / py-smoke helpers
 ├── THIRD-PARTY-LICENSES.md         # notices for the 224 bundled crates
@@ -393,6 +394,8 @@ go vet ./cmd/...                                               # Go static analy
 go build -o /tmp/ndt-go ./cmd && go build -o /tmp/ndt-tui -tags tui ./cmd/tui
 python3 -m py_compile network-diagnostic.py                    # Python syntax gate
 ```
+
+CI (`.github/workflows/rust.yml`) runs the Rust lint and tests on Linux, Windows and macOS for every push that changes the engine, and checks that the program finds the connection in use there. It also builds the portable Windows `.exe`, runs it on Windows and keeps it for 14 days as a download of the run.
 
 All Rust unit/integration tests run against loopback only — CI and offline machines pass without internet. The Go utils suite resolves IP literals only — also offline-safe.
 
