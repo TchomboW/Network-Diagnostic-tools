@@ -23,8 +23,9 @@ const MAX_ANSWER_CHARS: usize = 700;
 /// Google AI Mode with the question filled in.
 const AI_URL: &str = "https://www.google.com/search?udm=50";
 
-/// `issues` are the ones shown to the user; `speed` is (down, up) in Mbps.
-pub fn question(r: &Report, issues: &[Issue], speed: Option<(f64, f64)>) -> String {
+/// `issues` are the ones shown to the user; `speed` is (down, up) in Mbps;
+/// `path` describes the router and the internet.
+pub fn question(r: &Report, issues: &[Issue], speed: Option<(f64, f64)>, path: Option<String>) -> String {
     let p = &r.ping;
     let mut facts = vec![if p.received > 0 {
         format!(
@@ -49,6 +50,7 @@ pub fn question(r: &Report, issues: &[Issue], speed: Option<(f64, f64)>) -> Stri
     if let Some((down, up)) = speed {
         facts.push(format!("speed {down:.0} Mbps down, {up:.0} Mbps up"));
     }
+    facts.extend(path);
     // Codes, not messages: messages can name the target.
     let found: Vec<String> = issues.iter().map(|i| i.code.replace('_', " ")).collect();
     let found = if found.is_empty() { "none".into() } else { found.join(", ") };
@@ -186,7 +188,7 @@ mod tests {
         let url = format!("https://{host}/x");
         let e = |s: &str| Some(format!("{url} 10.1.2.3 {host}: {s}"));
         let mut r = Report {
-            timestamp: "t".into(), target: url.clone(), host: host.into(), run_ms: 1.0,
+            timestamp: "t".into(), target: url.clone(), host: host.into(), run_ms: 1.0, network: None,
             ping: PingReport {
                 method: "icmp".into(), transmitted: 4, received: 0, loss_pct: 100.0, min_ms: 0.0,
                 avg_ms: 0.0, max_ms: 0.0, jitter_ms: 0.0, rtts_ms: vec![], error: None,
@@ -199,7 +201,7 @@ mod tests {
         };
         let safe = |q: &str| assert!(!q.contains("secret") && !q.contains("10.1.2.3"), "{q}");
 
-        let q = question(&r, &detect(&r), Some((50.0, 10.0)));
+        let q = question(&r, &detect(&r), Some((50.0, 10.0)), None);
         safe(&q);
         for part in ["no ping reply", "certificate not accepted", "ping blocked, http failure", "50 Mbps down"] {
             assert!(q.contains(part), "{part}: {q}");
@@ -209,7 +211,7 @@ mod tests {
         r.dns.error = e("Name or service not known");
         r.tcp.ok = false;
         r.tcp.error = e("x");
-        let q = question(&r, &detect(&r), None);
+        let q = question(&r, &detect(&r), None, None);
         safe(&q);
         assert!(q.contains("DNS failed (unknown name)") && q.contains("dns failure"), "{q}");
     }

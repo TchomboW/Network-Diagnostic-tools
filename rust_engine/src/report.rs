@@ -3,6 +3,7 @@
 //! `Report` is the full nested structure; `FlatMetrics` is the legacy shape
 //! served by `/api/metrics` for compatibility with the original web dashboard.
 
+use crate::link::Link;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -93,6 +94,9 @@ pub struct Report {
     pub host: String,
     /// Wall time of the whole parallel run, milliseconds.
     pub run_ms: f64,
+    /// The connection in use (Wi-Fi, Ethernet, ...); `None` if there is none.
+    #[serde(default)]
+    pub network: Option<Link>,
     pub ping: PingReport,
     pub dns: DnsReport,
     pub tcp: TcpReport,
@@ -145,11 +149,11 @@ pub fn round2(v: f64) -> f64 {
 /// Implemented without a date/time dependency: civil-from-days algorithm
 /// (Howard Hinnant), unit-tested below.
 pub fn utc_now_rfc3339() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    rfc3339_from_unix(secs)
+    rfc3339_from_unix(unix_now())
+}
+
+pub fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 pub fn rfc3339_from_unix(secs: i64) -> String {
@@ -210,6 +214,7 @@ mod tests {
             target: "8.8.8.8".into(),
             host: "8.8.8.8".into(),
             run_ms: 1.0,
+            network: None,
             ping: PingReport {
                 method: "icmp".into(),
                 transmitted: 4,

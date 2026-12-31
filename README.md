@@ -1,20 +1,26 @@
 # Network Diagnostic Tools
 
-Cross-platform network diagnostics: **real ICMP ping** (loss + jitter), DNS resolution with TTL cache, TCP connectivity, HTTP time-to-first-byte, and Cloudflare-backed speed tests — with a CLI, an interactive **TUI**, and a **self-contained web dashboard**.
+Cross-platform network diagnostics: **real ICMP ping** (loss + jitter), DNS resolution with TTL cache, TCP connectivity, HTTP time-to-first-byte, and Cloudflare-backed speed tests. It says **where a fault is** (your Wi-Fi or cable, your provider or the target), shows whether you are on **Wi-Fi or Ethernet**, and keeps an **outage history** — with a CLI, an interactive **TUI**, and a **self-contained web dashboard**.
 
 This repo ships **three implementations**:
 
 | Implementation | Role | Status |
 |---|---|---|
 | **Rust engine** (`rust_engine/`, v0.3.1) | ★ primary — the released binary: parallel checks, single static executable, TUI + web + JSON + benchmark mode | released via CI |
-| **Go engine** (`cmd/`, v0.2.0) | full-featured source implementation — same feature set as Rust (parallel, real ICMP + labeled fallback, DNS cache, jitter/loss, JSON, exit codes, web dashboard) | source-maintained |
+| **Go engine** (`cmd/`, v0.2.0) | source implementation with the same core checks as Rust, but without fault location, the Wi-Fi/Ethernet label, outage history and Ask AI (parallel, real ICMP + labeled fallback, DNS cache, jitter/loss, JSON, exit codes, web dashboard) | source-maintained |
 | **Python checker** (`network-diagnostic.py`) | minimal fast checker — single file, **stdlib only**, parallel checks, no speed test by design | source-maintained |
 
 The retired v0.1.0 Go original remains in git history and in the [v0.1.0 release](https://github.com/TchomboW/Network-Diagnostic-tools/releases/tag/v0.1.0).
 
 ## Unreleased
 
+**New: Where's the problem?** — `--tui` tests your router, the internet and the target side by side, and says which part is at fault. A single run shows it as `[PATH ]`. (Rust engine)
+
+**New: outage history** — `--tui` records outages and latency in a file on your computer. Press `h`, or run `network_tool --history 7d`. (Rust engine)
+
 **New: Ask AI** — press `a` in `--tui` for a short AI conclusion, shown in the dashboard. No account, key or local model needed: it uses the free models of the Kilo AI Gateway, which may log questions and use them to improve services. If that is unavailable, press `b` to open the same question in Google AI Mode, or paste it into any other AI. The question contains measurements and findings, never the target's name or address. Nothing is sent until you press `a`.
+
+**New: Wi-Fi or Ethernet?** — every run and both dashboards show the connection in use, e.g. `Ethernet (eth0)`. It is `network` in the JSON, and `--tui` logs when it changes. Fault messages name it too ("your cable or router"), and the outage history shows which connection each outage began on. (Rust engine)
 
 **More accurate issues and recommendations** (Rust and Go engines)
 
@@ -90,8 +96,9 @@ network_tool [OPTIONS]
 Modes (pick one):
   (default)            one diagnostic run, then exit
   --watch              keep running every --interval (or --duration Ns then exit)
-  --tui                interactive terminal dashboard (p pause · r run now · R restart · g report · a ask AI · q quit)
+  --tui                interactive terminal dashboard (p pause · r run now · R restart · g report · h history · a ask AI · q quit)
   --web [--port P]     browser dashboard at http://localhost:P (default 8080)
+  --history [PERIOD]   show outages recorded by --tui, e.g. 7d (default: 24h)
   --bench N            run N full diagnostics, print min/avg/p95/max timing table
 
 Checks:
@@ -105,6 +112,8 @@ Checks:
       --speed-interval D  how often --tui repeats the speed test (default: 5m)
       --speed-bytes N  speed-test download size     (default: 7500000)
 
+      --no-history     do not record outages while --tui is open
+
 Output:
       --json           JSON report (single: pretty object; watch: NDJSON lines)
   -v, --verbose        per-probe RTTs, cache stats, issue details
@@ -117,7 +126,10 @@ Output:
 
 ```
 $ network_tool -t cloudflare.com
+[PATH ] router 0.4 ms > internet 2.9 ms > target 7.1 ms
+
 --- Run #1 (2026-12-08T07:24:00Z) ---
+[NET  ] Wi-Fi (en0)
 [PING ] 4/4 probes, 0.0% loss | min 6.9 / avg 67.8 / max 127.5 ms | jitter 55.0 ms (icmp)
 [DNS  ] cloudflare.com in 22.4 ms -> 104.16.132.229, 104.16.133.229
 [TCP  ] :443 OK in 30.3 ms
@@ -142,9 +154,79 @@ network_tool --tui --speed-interval 1m     # speed test every minute
 | `r` | run every check now |
 | `R` | restart the session and measure a new baseline |
 | `g` | show the report |
+| `h` | show the outage history of the last day and week |
 | `a` | ask an AI about the results (`b` in the popup: ask in the browser instead) |
 | `q` | quit |
 | Tab / arrows + Enter, or mouse | use the buttons |
+
+#### Where's the problem?
+
+The line below the buttons shows every part of the way:
+
+```
+You > Router 1 ms > Internet DOWN > Target DOWN   Fault: your provider or modem
+```
+
+| Router | Internet | Target | Fault |
+|---|---|---|---|
+| no answer | no answer | no answer | your Wi-Fi or router (on a cable: [your cable or router](#wi-fi-or-ethernet)) |
+| answers | no answer | no answer | your provider or modem |
+| never answered | no answer | no answer | your router or provider (cannot be told apart) |
+| any | answers | no answer | only the target, or its DNS name |
+
+- "Answers" means a ping reply, or a TCP connection for hosts that block ping. "Internet" is `1.1.1.1`, with `8.8.8.8` as backup.
+- A fault needs 3 failed samples in a row, about 5 seconds. Shorter drops only show up as packet loss.
+- If everything answers but slowly or with losses, the line shows `Slow:` and the part where it starts.
+- The router is found from the IPv4 default route. Behind a VPN it may show as `?`.
+
+#### Wi-Fi or Ethernet?
+
+Every mode shows which connection is being tested:
+
+```
+Network Monitoring Dashboard  example.com  Ethernet (enp0s31f6)  LIVE
+```
+
+| Where | What you see |
+|---|---|
+| `--tui` | in the header and the report (`g`); a change is logged: `network changed: Ethernet (eth0) -> Wi-Fi (wlan0)` |
+| single run, `--watch` | `[NET  ] Ethernet (eth0)`, or `no connection found` |
+| `--web` | in the top bar |
+| `--json`, `/api/report` | `"network": {"kind": "ethernet", "name": "eth0"}`, or `null` without a connection |
+
+`kind` is `wifi`, `ethernet`, `mobile`, `vpn` or `other` (e.g. a bridge). `name` is what the system calls the connection.
+
+Faults at your end are worded to match:
+
+| Connection | Fault | Advice when the router cannot be reached |
+|---|---|---|
+| Wi-Fi | your Wi-Fi or router | check that the Wi-Fi is connected, then restart the router |
+| Ethernet | your cable or router | check that the cable is plugged in at both ends, then restart the router |
+| Mobile | your mobile connection | check the Wi-Fi or cable, then restart the router |
+| other or unknown | your Wi-Fi, cable or router | check the Wi-Fi or cable, then restart the router |
+
+- The connection is the one the IPv4 default route uses. If Wi-Fi and a cable are both connected, only the one in use is shown.
+- It is read again with every check.
+- An unplugged cable takes the default route away, so `--tui` words the fault for the last known connection.
+- Some VPNs leave the default route alone; then the connection below the VPN is shown.
+- The Wi-Fi network name (SSID) and signal strength are not shown.
+
+#### Outage history
+
+```
+$ network_tool --history
+=== Outage history, last 1 d ===
+Watched for 9 h 12 min.
+2 outages, 1 min 10 s in total, longest 40 s:
+  Thu 31 Dec 03:12  30 s on Ethernet: your provider or modem
+  Wed 30 Dec 21:04  40 s on Wi-Fi: your Wi-Fi or router
+Internet ping 5 ms on average; slowest hour Wed 21:00: 48 ms.
+Lost pings to the internet, outages included: 0.2%.
+```
+
+- Each outage names the connection that was in use when it began. Outages recorded by older versions do not have it.
+- It is recorded only while `--tui` is open and not paused. Times are local. `--no-history` turns it off.
+- It stays on your computer, for 90 days, and contains the names of your targets: `~/.local/state/network_tool/history.jsonl` on Linux, `~/Library/Application Support/network_tool/` on macOS, `%LOCALAPPDATA%\network_tool\` on Windows.
 
 #### Ask AI
 
@@ -177,7 +259,7 @@ The Rust dashboard is **fully self-contained** (no CDN, works offline):
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/api/metrics` | GET | Flat metrics (schema-compatible with the Go dashboard) |
-| `/api/report` | GET | Full structured report |
+| `/api/report` | GET | Full structured report, including the connection in use (`network`) |
 | `/api/history?n=60` | GET | Recent runs for charts |
 | `/api/set-target` | POST | Change target (`{"target":"…"}`), triggers immediate run |
 | `/api/toggle-pause` | POST | Pause/resume monitoring (optionally `{"pause":true/false}`) |
@@ -248,7 +330,7 @@ Internal `--bench 5` breakdown (ms): ping avg 26–58, DNS 0 (cached), TCP 9–1
 # Rust engine (primary)
 cd rust_engine
 cargo build --release            # native → target/release/network_tool
-cargo test                       # 43 tests, loopback-only (no internet needed)
+cargo test                       # 86 tests, loopback-only (no internet needed)
 cargo clippy --all-targets       # must be warning-free
 
 # Portable Windows .exe from macOS/Linux (needs: brew/apt mingw-w64 + rustup target add x86_64-pc-windows-gnu)
@@ -269,7 +351,11 @@ Network-Diagnostic-tools/
 │   │   ├── icmp.rs                 # raw ICMP + labeled TCP fallback + jitter/loss stats
 │   │   ├── dns.rs                  # resolver with TTL cache
 │   │   ├── tcp.rs  http.rs  speed.rs
-│   │   ├── issues.rs               # threshold-based issue detection
+│   │   ├── issues.rs               # judges all checks together: one finding per cause
+│   │   ├── path.rs                 # "Where's the problem?": router, internet, target
+│   │   ├── link.rs                 # Wi-Fi or Ethernet: the connection in use
+│   │   ├── history.rs              # outage history file and summary
+│   │   ├── ai.rs                   # Ask AI
 │   │   ├── report.rs               # JSON schema (flat metrics + full report)
 │   │   ├── tui.rs                  # ratatui dashboard
 │   │   ├── web.rs                  # axum API + embedded UI
@@ -279,6 +365,7 @@ Network-Diagnostic-tools/
 │   └── tests/integration.rs        # end-to-end loopback tests
 ├── cmd/                            # Go engine CLI (web dashboard embedded)
 │   ├── main.go                     # parallel fan-out, ICMP+fallback, JSON, exit codes
+│   ├── issues.go                   # the same issue rules for Go
 │   ├── tui/                        # Go TUI — build with -tags tui
 │   └── web/                        # dashboard static assets + template
 ├── utils/                          # Go DNS TTL cache (module network_tool/utils)
@@ -297,9 +384,10 @@ Network-Diagnostic-tools/
 ## Testing
 
 ```bash
-cd rust_engine && cargo test && cargo clippy --all-targets   # 43 tests + lint gate
+cd rust_engine && cargo test && cargo clippy --all-targets   # 86 tests + lint gate
 cargo test -- --ignored                                        # live-internet test (optional)
 
+go test -race ./cmd                                            # Go issue rules
 cd utils && go test -race ./...                                # Go DNS cache suite (race-clean)
 go vet ./cmd/...                                               # Go static analysis
 go build -o /tmp/ndt-go ./cmd && go build -o /tmp/ndt-tui -tags tui ./cmd/tui

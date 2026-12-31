@@ -7,6 +7,7 @@ use clap::Parser;
 use network_tool::{
     config::parse_duration,
     engine::EngineConfig,
+    history, issues, path,
     report::Report,
 };
 use std::process::exit;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
     name = "network_tool",
     version,
     about = "Fast, portable network diagnostics — ICMP ping, DNS, TCP, HTTP TTFB and speed test with CLI, TUI and web dashboard",
-    after_help = "Examples:\n  network_tool                          one-shot run against 8.8.8.8\n  network_tool -t example.com --json    machine-readable output\n  network_tool --watch -i 10s           keep monitoring every 10s\n  network_tool --tui                    interactive dashboard\n  network_tool --web --port 8080        browser dashboard\n  network_tool --bench 20               timing benchmark\n\nExit codes: 0 = clean, 2 = issues detected (single run), 1 = usage error.\nPing uses raw ICMP when the OS permits; otherwise a labeled TCP-connect\nfallback (real RTT, unlike the old UDP probe). On Windows/Linux run as\nAdministrator (or with CAP_NET_RAW) for true ICMP."
+    after_help = "Examples:\n  network_tool                          one-shot run against 8.8.8.8\n  network_tool -t example.com --json    machine-readable output\n  network_tool --watch -i 10s           keep monitoring every 10s\n  network_tool --tui                    interactive dashboard\n  network_tool --web --port 8080        browser dashboard\n  network_tool --history 7d             outages recorded by --tui\n  network_tool --bench 20               timing benchmark\n\nExit codes: 0 = clean, 2 = issues detected (single run), 1 = usage error.\nPing uses raw ICMP when the OS permits; otherwise a labeled TCP-connect\nfallback (real RTT, unlike the old UDP probe). On Windows/Linux run as\nAdministrator (or with CAP_NET_RAW) for true ICMP."
 )]
 struct Cli {
     /// Target host to monitor (IP, hostname, or URL)
@@ -65,6 +66,12 @@ struct Cli {
     /// TCP probe port
     #[arg(long, default_value = "443")]
     tcp_port: u16,
+    /// Show recorded outages and exit (e.g. --history 7d; default: 24h)
+    #[arg(long, value_name = "PERIOD", num_args = 0..=1, default_missing_value = "24h")]
+    history: Option<String>,
+    /// Do not record outages while --tui is open
+    #[arg(long)]
+    no_history: bool,
     /// Run N full diagnostics and print timing statistics
     #[arg(long)]
     bench: Option<u32>,
@@ -102,6 +109,12 @@ async fn main() {
         dns_ttl: Duration::from_secs(60),
     };
 
+    // ---- outage history ----
+    if let Some(period) = &cli.history {
+        show_history(req_dur(period, "--history"));
+        exit(0);
+    }
+
     // ---- benchmark mode ----
     if let Some(n) = cli.bench {
         network_tool::bench::run(cfg, n).await;
@@ -123,7 +136,8 @@ async fn main() {
 
     // ---- TUI ----
     if cli.tui {
-        if let Err(e) = network_tool::tui::run(cfg, interval, speed_interval).await {
+        let history_file = history::default_file().filter(|_| !cli.no_history);
+        if let Err(e) = network_tool::tui::run(cfg, interval, speed_interval, history_file).await {
             fail(&format!("tui: {e}"));
         }
         exit(0);
@@ -156,6 +170,10 @@ async fn main() {
     }
 
     if !watch {
+        // First and on its own: the speed test would slow the pings down.
+        if !cli.json {
+            print_path(&path::Prober::new(engine.clone()).sample().await, &engine.config().target);
+        }
         let r = engine.run().await;
         if cli.json {
             println!("{}", serde_json::to_string_pretty(&r).unwrap_or_else(|_| "{}".into()));
@@ -198,8 +216,46 @@ async fn main() {
     exit(0);
 }
 
+fn show_history(period: Duration) {
+    let Some(file) = history::default_file() else { fail("no home directory to keep a history in") };
+    let since = network_tool::report::unix_now() - period.as_secs() as i64;
+    let records = history::load(&file, since)
+        .unwrap_or_else(|e| fail(&format!("cannot read {}: {e}", file.display())));
+    println!("=== Outage history, last {} ===", history::span(period.as_secs() as i64));
+    for line in history::summary(&records, since, 50) {
+        println!("{line}");
+    }
+    println!("\nRecorded while --tui is open, in {}", file.display());
+}
+
+/// "[PATH ] router 1 ms > internet 3 ms > target 9 ms"
+fn print_path(s: &path::Sample, target: &str) {
+    let hop = |name: &str, reach: path::Reach| match reach {
+        path::Reach::Ping(ms) | path::Reach::Alive(ms) => format!("{name} {ms:.1} ms"),
+        path::Reach::Down => format!("{name} DOWN"),
+        path::Reach::Unknown => format!("{name} ?"),
+    };
+    let router = if s.connected { s.router } else { path::Reach::Down };
+    println!(
+        "[PATH ] {} > {} > {}",
+        hop("router", router),
+        hop("internet", s.internet),
+        hop("target", s.target)
+    );
+    if let Some(place) = path::locate(s) {
+        let i = issues::fault(place, target, s.link);
+        println!("        {}. {}", i.message, i.advice);
+    }
+    println!();
+}
+
 fn print_report(r: &Report, run: u64, verbose: bool) {
     println!("--- Run #{run} ({}) ---", r.timestamp);
+
+    match &r.network {
+        Some(n) => println!("[NET  ] {n}"),
+        None => println!("[NET  ] no connection found"),
+    }
 
     let p = &r.ping;
     if p.received > 0 {

@@ -7,13 +7,15 @@
 //! false packet loss.
 //!
 //! Keys: p = pause/resume, r = run everything now, R = restart session,
-//! g = report, a = ask an AI, q = quit. Buttons also work with the mouse or Tab + Enter.
+//! g = report, h = outage history, a = ask an AI, q = quit. Buttons also work with the mouse or Tab + Enter.
 
 use crate::{
     ai,
     engine::{Engine, EngineConfig},
+    history::{self, Tracker},
     icmp,
     issues::{self, JITTER_WARN_MS, LATENCY_WARN_MS, LOSS_WARN_PCT},
+    path::{self, PathView, Place, Prober, Reach, Sample},
     report::{Issue, PingReport, Report, SpeedReport},
 };
 use ratatui::{
@@ -32,6 +34,7 @@ use ratatui::{
 };
 use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,6 +64,8 @@ const FULL_HEIGHT: u16 = 37;
 enum Update {
     /// One live latency sample; `None` = no reply.
     Ping(Option<f64>),
+    /// The same moment, for every part of the way to the target.
+    Path(Sample),
     ChecksStarted,
     Checks(Box<Report>),
     SpeedStarted,
@@ -81,6 +86,7 @@ enum Action {
     Pause,
     Restart,
     Report,
+    History,
     AskAi,
     /// Open the popup's question in the browser instead.
     AiInBrowser,
@@ -108,6 +114,12 @@ struct TuiState {
     paused: bool,
     focus: usize,
     show_report: bool,
+    path: PathView,
+    tracker: Tracker,
+    /// Where the history is kept; `None` = not recorded.
+    history_file: Option<PathBuf>,
+    /// The history popup's text while it is open.
+    history: Option<Vec<String>>,
     /// The "Ask AI" popup while it is open.
     ai: Option<AiPopup>,
 }
@@ -134,7 +146,35 @@ fn clock(ts: &str) -> &str {
 
 impl TuiState {
     fn new(target: String, speed_enabled: bool) -> Self {
-        Self { target, speed_enabled, ..Default::default() }
+        Self { tracker: Tracker::new(&target), target, speed_enabled, ..Default::default() }
+    }
+
+    /// Stops recording when the file cannot be written.
+    fn store(&mut self, records: &[history::Record]) {
+        let Some(file) = &self.history_file else { return };
+        if let Err(e) = history::append(file, records) {
+            self.log(format!("history is off, cannot write {}: {e}", file.display()));
+            self.history_file = None;
+        }
+    }
+
+    /// The last day and week, including what is not in the file yet.
+    fn history_lines(&self) -> Vec<String> {
+        const DAY: i64 = 86_400;
+        let Some(file) = &self.history_file else {
+            return vec!["The history is not being recorded (--no-history, or no writable folder).".into()];
+        };
+        let now = crate::report::unix_now();
+        let mut records = match history::load(file, now - 7 * DAY) {
+            Ok(r) => r,
+            Err(e) => return vec![format!("Cannot read {}: {e}", file.display())],
+        };
+        records.extend(self.tracker.pending());
+        let mut lines = vec!["LAST 24 HOURS".to_string()];
+        lines.extend(history::summary(&records, now - DAY, 5));
+        lines.extend([String::new(), "LAST 7 DAYS".into()]);
+        lines.extend(history::summary(&records, now - 7 * DAY, 3));
+        lines
     }
 
     fn log(&mut self, msg: impl AsRef<str>) {
@@ -150,6 +190,20 @@ impl TuiState {
     fn apply(&mut self, u: Update) {
         match u {
             Update::Ping(ms) => push_capped(&mut self.pings, ms, HISTORY_CAP),
+            Update::Path(sample) => {
+                self.path.push(sample);
+                let (records, event) = self.tracker.push(sample);
+                match event {
+                    Some(history::Event::Lost(place)) => {
+                        self.log(format!("connection lost: {}", place.label(sample.link)));
+                    }
+                    Some(history::Event::Back { secs }) => {
+                        self.log(format!("connection back after {}", history::span(secs)));
+                    }
+                    None => {}
+                }
+                self.store(&records);
+            }
             Update::ChecksStarted => self.activity = Some(("CHECKING", Instant::now())),
             Update::SpeedStarted => self.activity = Some(("SPEED TEST", Instant::now())),
             Update::Checks(r) => {
@@ -168,6 +222,10 @@ impl TuiState {
                     if let Some(e) = e.as_ref().filter(|_| name == "dns" || !no_address) {
                         self.error(format!("{name}: {e}"));
                     }
+                }
+                let network = |r: &Report| r.network.as_ref().map_or("none".into(), |n| n.to_string());
+                if let Some(old) = self.latest.as_ref().map(network).filter(|old| *old != network(&r)) {
+                    self.log(format!("network changed: {old} -> {}", network(&r)));
                 }
                 let checked = format!("{} checked in {:.0} ms", r.host, r.run_ms);
                 self.latest = Some(*r);
@@ -209,6 +267,9 @@ impl TuiState {
         *self = Self {
             logs: std::mem::take(&mut self.logs),
             focus: self.focus,
+            // The history goes on: a restart does not undo an outage.
+            tracker: std::mem::take(&mut self.tracker),
+            history_file: self.history_file.take(),
             ..Self::new(std::mem::take(&mut self.target), self.speed_enabled)
         };
         self.log("session restarted, measuring a new baseline");
@@ -232,29 +293,61 @@ impl TuiState {
     /// Issues of the latest check, judged with the live ping statistics.
     fn check_issues(&self) -> Vec<Issue> {
         match (&self.latest, self.ping()) {
-            (Some(r), Some(ping)) => issues::detect(&Report { ping, ..r.clone() }),
+            (Some(r), Some(ping)) => self.locate(issues::detect(&Report { ping, ..r.clone() })),
             _ => vec![],
         }
+    }
+
+    /// Adds where the problem is.
+    fn locate(&self, mut found: Vec<Issue>) -> Vec<Issue> {
+        let link = self.path.latest().and_then(|s| s.link);
+        match self.path.fault() {
+            // Everything the checks found follows from this.
+            Some(p @ (Place::Local | Place::Provider | Place::Network)) => {
+                return vec![issues::fault(p, &self.target, link)];
+            }
+            Some(Place::Target) => {
+                for i in found.iter_mut().filter(|i| i.code == "unreachable") {
+                    *i = issues::fault(Place::Target, &self.target, link);
+                }
+            }
+            // The DNS findings of the check already say it, with the reason.
+            Some(Place::Dns) | None => {}
+        }
+        if let Some(part) = self.path.slow_part() {
+            for i in &mut found {
+                if matches!(i.code.as_str(), "packet_loss" | "high_latency" | "high_jitter") {
+                    i.message += &format!(" (cause: {})", part.label(link));
+                    if let Some(advice) = issues::slow_advice(part, link) {
+                        i.advice = advice.into();
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// The question for an AI about the current results, once there are any.
     fn ai_question(&self) -> Option<String> {
         let report = Report { ping: self.ping()?, ..self.latest.clone()? };
         let speed = self.speed.as_ref().filter(|s| s.error.is_none());
-        Some(ai::question(&report, &self.issues(), speed.map(|s| (s.download_mbps, s.upload_mbps))))
+        Some(ai::question(&report, &self.issues(), speed.map(|s| (s.download_mbps, s.upload_mbps)), self.path.facts()))
     }
 
     /// Closes an open popup; false when there was none.
     fn close_popup(&mut self) -> bool {
         let report = std::mem::take(&mut self.show_report);
-        self.ai.take().is_some() || report
+        let history = self.history.take().is_some();
+        self.ai.take().is_some() || report || history
     }
 
     /// Check issues plus the dashboard-only ones (speed, baseline, Zscaler).
     fn issues(&self) -> Vec<Issue> {
         let mut v = self.check_issues();
         // Without DNS or any connection these fail too; that is not news.
-        let offline = v.iter().any(|i| i.code == "dns_failure" || i.code == "unreachable");
+        let offline = v.iter().any(|i| {
+            i.code == "dns_failure" || i.code == "unreachable" || i.code.ends_with("_down")
+        });
         if let Some(s) = &self.speed {
             if !offline {
                 v.extend(issues::speed_failure(s));
@@ -296,9 +389,19 @@ fn release_mouse() {
     let _ = execute!(io::stdout(), DisableMouseCapture);
 }
 
-pub async fn run(cfg: EngineConfig, interval: Duration, speed_interval: Duration) -> io::Result<()> {
+/// `history_file` = where to record outages, if at all.
+pub async fn run(
+    cfg: EngineConfig,
+    interval: Duration,
+    speed_interval: Duration,
+    history_file: Option<PathBuf>,
+) -> io::Result<()> {
     let speed_enabled = cfg.speed;
     let mut state = TuiState::new(cfg.target.clone(), speed_enabled);
+    if let Some(e) = history_file.as_ref().and_then(|f| history::prune(f, crate::report::unix_now()).err()) {
+        state.log(format!("cannot tidy up the history: {e}"));
+    }
+    state.history_file = history_file;
     // The engine's own (parallel) speed test stays off; see the module docs.
     let engine = Engine::new(EngineConfig { speed: false, ..cfg });
     let paused = Arc::new(AtomicBool::new(false));
@@ -361,6 +464,9 @@ pub async fn run(cfg: EngineConfig, interval: Duration, speed_interval: Duration
         })
         .await;
 
+    // Before touching the terminal, which may be gone.
+    let records = state.tracker.finish();
+    state.store(&records);
     release_mouse();
     ratatui::restore();
     result
@@ -372,7 +478,7 @@ struct Schedule {
     speed_enabled: bool,
 }
 
-/// Feeds the latency graph. Skips the speed test, which would distort it.
+/// Feeds the latency graph and the fault location. Skips the speed test, which would distort it.
 async fn live_pings(
     engine: Engine,
     paused: Arc<AtomicBool>,
@@ -381,15 +487,20 @@ async fn live_pings(
 ) {
     let mut ticker = tokio::time::interval(LIVE_PING_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut prober = Prober::new(engine);
     let suspended = || paused.load(Ordering::Relaxed) || speed_running.load(Ordering::Relaxed);
     loop {
         ticker.tick().await;
         if suspended() {
             continue;
         }
-        let ms = engine.ping_live().await;
+        let sample = prober.sample().await;
         // Drop a sample that overlapped the start of a speed test.
-        if !suspended() && tx.send(Update::Ping(ms)).await.is_err() {
+        if suspended() {
+            continue;
+        }
+        let _ = tx.send(Update::Ping(sample.target.ping_ms())).await;
+        if tx.send(Update::Path(sample)).await.is_err() {
             return;
         }
     }
@@ -442,6 +553,25 @@ async fn produce(
     }
 }
 
+/// Resolves when the terminal window is closed or the process is told to stop,
+/// so that the history can still be saved.
+async fn terminated() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let (Ok(mut hangup), Ok(mut term)) = (signal(SignalKind::hangup()), signal(SignalKind::terminate())) {
+            tokio::select! { _ = hangup.recv() => {}, _ = term.recv() => {} }
+            return;
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(mut close) = tokio::signal::windows::ctrl_close() {
+        close.recv().await;
+        return;
+    }
+    std::future::pending().await
+}
+
 async fn event_loop(
     terminal: &mut Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>,
     state: &mut TuiState,
@@ -454,6 +584,7 @@ async fn event_loop(
     // Keeps the elapsed time in the header moving while a check is running.
     let mut redraw = tokio::time::interval(Duration::from_secs(1));
     redraw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut terminated = std::pin::pin!(terminated());
     loop {
         terminal.draw(|f| draw(f, state))?;
         let action = tokio::select! {
@@ -468,10 +599,12 @@ async fn event_loop(
             },
             _ = redraw.tick() => None,
             _ = tokio::signal::ctrl_c() => Some(Action::Quit),
+            _ = &mut terminated => Some(Action::Quit),
         };
         match action {
             Some(Action::Quit) => return Ok(()),
             Some(Action::Report) => state.show_report = true,
+            Some(Action::History) => state.history = Some(state.history_lines()),
             Some(Action::AskAi) => match state.ai_question() {
                 Some(question) => {
                     state.log("asking AI");
@@ -521,6 +654,7 @@ fn on_key(state: &mut TuiState, k: KeyEvent, commands: &mpsc::Sender<Command>) -
         KeyCode::Char('p') => return Some(Action::Pause),
         KeyCode::Char('R') => return Some(Action::Restart),
         KeyCode::Char('g') => return Some(Action::Report),
+        KeyCode::Char('h') => return Some(Action::History),
         KeyCode::Char('a') => return Some(Action::AskAi),
         KeyCode::Enter | KeyCode::Char(' ') => return Some(BUTTONS[state.focus]),
         KeyCode::Tab | KeyCode::Right => state.focus = (state.focus + 1) % BUTTONS.len(),
@@ -692,7 +826,8 @@ fn draw(f: &mut Frame, state: &TuiState) {
     let root = f.area();
     let full = root.height >= FULL_HEIGHT;
     let (grid_h, errors_h) = if full { (15, 5) } else { (7, 4) };
-    let [header, _buttons, grid, errors, findings, log, footer] = Layout::vertical([
+    let [header, _buttons, way, grid, errors, findings, log, footer] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(grid_h),
@@ -705,6 +840,7 @@ fn draw(f: &mut Frame, state: &TuiState) {
 
     draw_header(f, header, state);
     draw_buttons(f, root, state);
+    f.render_widget(Paragraph::new(way_line(&state.path)).centered(), way);
     draw_grid(f, grid, state, full);
 
     let lines: Vec<Line> = if state.errors.is_empty() {
@@ -734,15 +870,51 @@ fn draw(f: &mut Frame, state: &TuiState) {
         log,
     );
 
-    let hint = " p pause · r run now · R restart · g report · a ask AI · q quit · Tab/Enter or mouse";
+    let hint = " p pause · r run · R restart · g report · h history · a AI · q quit · Tab/mouse";
     f.render_widget(Paragraph::new(hint).dim(), footer);
 
     if state.show_report {
         draw_report(f, root, state);
     }
+    if let Some(lines) = &state.history {
+        let lines: Vec<Line> = lines
+            .iter()
+            .map(|l| match l.starts_with("LAST ") {
+                true => Line::from(l.as_str().bold()),
+                false => Line::from(l.as_str()),
+            })
+            .collect();
+        let area = popup_area(root, lines.len() as u16 + 2);
+        f.render_widget(Clear, area);
+        f.render_widget(Paragraph::new(lines).block(panel("OUTAGE HISTORY (any key to close)")), area);
+    }
     if let Some(popup) = &state.ai {
         draw_ai(f, root, popup);
     }
+}
+
+/// "You > Router 1 ms > Internet 3 ms > Target 9 ms   all good"
+fn way_line(path: &PathView) -> Line<'static> {
+    let Some(s) = path.latest() else { return Line::from("Where's the problem? Testing...".dark_gray()) };
+    let hop = |name: &str, reach: Reach| match reach {
+        Reach::Ping(ms) | Reach::Alive(ms) => format!("{name} {ms:.0} ms").green(),
+        Reach::Down => format!("{name} DOWN").red().bold(),
+        Reach::Unknown => format!("{name} ?").dark_gray(),
+    };
+    let router = if s.connected { s.router } else { Reach::Down };
+    let mut spans = vec![Span::from("You").green()];
+    for h in [hop("Router", router), hop("Internet", s.internet), hop("Target", s.target)] {
+        spans.extend([" > ".dark_gray(), h]);
+    }
+    spans.push(Span::from("   "));
+    spans.push(match (path.fault(), path.slow_part(), path::locate(s)) {
+        (Some(p), _, _) => format!("Fault: {}", p.label(s.link)).red().bold(),
+        (_, Some(p), _) => format!("Slow: {}", p.label(s.link)).yellow().bold(),
+        // Not confirmed yet.
+        (_, _, Some(_)) => "checking...".yellow(),
+        _ => "all good".green(),
+    });
+    Line::from(spans)
 }
 
 fn draw_header(f: &mut Frame, area: Rect, state: &TuiState) {
@@ -754,12 +926,21 @@ fn draw_header(f: &mut Frame, area: Rect, state: &TuiState) {
         (None, true) => "PAUSED".yellow().bold(),
         (None, false) => "LIVE".green().bold(),
     };
-    let line = Line::from(vec![
-        "Network Monitoring Dashboard".bold(),
-        Span::from(format!("  {}  ", state.target)),
-        status,
-    ]);
-    f.render_widget(Paragraph::new(line).centered(), area);
+    let line = |network: String| {
+        Line::from(vec![
+            "Network Monitoring Dashboard".bold(),
+            Span::from(format!("  {}  ", state.target)),
+            network.cyan().bold(),
+            status.clone(),
+        ])
+    };
+    let network = state.latest.as_ref().and_then(|r| r.network.as_ref());
+    let mut full = line(network.map_or(String::new(), |n| format!("{n}  ")));
+    if full.width() > area.width as usize {
+        // Whether it is Wi-Fi or Ethernet matters more than the name.
+        full = line(network.map_or(String::new(), |n| format!("{}  ", n.kind.label())));
+    }
+    f.render_widget(Paragraph::new(full).centered(), area);
 }
 
 fn draw_buttons(f: &mut Frame, root: Rect, state: &TuiState) {
@@ -769,6 +950,7 @@ fn draw_buttons(f: &mut Frame, root: Rect, state: &TuiState) {
             Action::Pause => "Pause",
             Action::Restart => "Restart",
             Action::Report => "Generate Report",
+            Action::History => "History",
             Action::AskAi | Action::AiInBrowser => "Ask AI",
             Action::Quit => "Quit",
         };
@@ -879,6 +1061,9 @@ fn draw_report(f: &mut Frame, root: Rect, state: &TuiState) {
         Some(r) => lines.push(Line::from(format!("Last check: {}", r.timestamp))),
         None => lines.push(Line::from("No results yet.")),
     }
+    if let Some(n) = state.latest.as_ref().and_then(|r| r.network.as_ref()) {
+        lines.push(Line::from(format!("Network: {n}")));
+    }
     lines.push(Line::default());
     for (label, value) in metrics(state, 24) {
         let mut line = Line::from(format!("{label:<15}").bold());
@@ -901,6 +1086,7 @@ fn draw_report(f: &mut Frame, root: Rect, state: &TuiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::{Link, LinkKind};
     use crate::report::{DnsReport, HttpReport, PingReport, TcpReport};
     use ratatui::backend::TestBackend;
 
@@ -910,6 +1096,7 @@ mod tests {
             target: "example.com".into(),
             host: "example.com".into(),
             run_ms: 100.0,
+            network: Some(Link { kind: LinkKind::Ethernet, name: "eth0".into() }),
             ping: PingReport {
                 method: "icmp".into(), transmitted: 4, received: 4, loss_pct: 0.0,
                 min_ms: 10.0, avg_ms: 12.0, max_ms: 15.0, jitter_ms: 1.0, rtts_ms: vec![], error: None,
@@ -960,6 +1147,26 @@ mod tests {
                 assert!(screen.contains(section), "{section} missing at {w}x{h}:\n{screen}");
             }
         }
+    }
+
+    #[test]
+    fn the_network_in_use_is_shown_and_changes_are_logged() {
+        let mut s = state();
+        s.apply(Update::Checks(Box::new(report())));
+        assert!(render(&s, 80, 24).contains("Ethernet (eth0)"));
+        // Too narrow for the name, but the kind stays.
+        let narrow = render(&s, 60, 24);
+        assert!(narrow.contains("Ethernet  LIVE") && !narrow.contains("eth0"), "{narrow}");
+        assert!(!s.logs.iter().any(|l| l.contains("network changed")));
+
+        let mut r = report();
+        r.network = Some(Link { kind: LinkKind::Wifi, name: "wlan0".into() });
+        s.apply(Update::Checks(Box::new(r)));
+        assert!(render(&s, 80, 24).contains("Wi-Fi (wlan0)"));
+        assert!(s.logs.iter().any(|l| l.ends_with("network changed: Ethernet (eth0) -> Wi-Fi (wlan0)")));
+
+        s.show_report = true;
+        assert!(render(&s, 100, 40).contains("Network: Wi-Fi (wlan0)"));
     }
 
     #[test]
@@ -1146,5 +1353,76 @@ mod tests {
         assert_eq!(on_key(&mut s, KeyCode::Char('b').into(), &tx), Some(Action::AiInBrowser));
         assert_eq!(on_key(&mut s, KeyCode::Char('q').into(), &tx), None);
         assert!(s.ai.is_none());
+    }
+
+    fn go(s: &mut TuiState, n: i64, from: i64, router: Reach, internet: Reach, target: Reach) {
+        for i in 0..n {
+            let sample = path::tests::sample(router, internet, target);
+            s.apply(Update::Path(Sample { at: from + i, link: Some(LinkKind::Ethernet), ..sample }));
+        }
+    }
+
+    #[test]
+    fn an_outage_is_one_finding_that_says_where() {
+        let mut s = state();
+        let ok = Reach::Ping(3.0);
+        let mut r = report();
+        r.ping.received = 0;
+        r.tcp.ok = false;
+        r.http.ok = false;
+        s.apply(Update::Checks(Box::new(r)));
+        s.apply(Update::Zscaler(None));
+        go(&mut s, 5, 0, ok, ok, ok);
+        for (router, internet, code, text) in [
+            (ok, Reach::Down, "provider_down", "your provider or modem"),
+            (Reach::Down, Reach::Down, "local_network_down", "your cable or router"),
+            (ok, ok, "target_down", "only the target"),
+        ] {
+            go(&mut s, 3, 10, router, internet, Reach::Down);
+            let codes: Vec<String> = s.issues().into_iter().map(|i| i.code).collect();
+            assert_eq!(codes, [code]);
+            for (w, h) in [(140, 50), (80, 24)] {
+                let screen = render(&s, w, h);
+                assert!(screen.contains(text), "{text} missing:\n{screen}");
+            }
+        }
+        let question = s.ai_question().unwrap();
+        assert!(question.contains("target down") && question.contains("home router answers in 3 ms"), "{question}");
+        assert!(!question.contains("example.com"));
+    }
+
+    #[test]
+    fn loss_says_which_part_causes_it() {
+        let mut s = state();
+        s.apply(Update::Checks(Box::new(report())));
+        for i in 0..40 {
+            let (ms, net) = if i % 5 == 0 { (None, Reach::Down) } else { (Some(9.0), Reach::Ping(9.0)) };
+            s.apply(Update::Ping(ms));
+            go(&mut s, 1, i, Reach::Ping(1.0), net, net);
+        }
+        assert!(s.issues()[0].message.contains("(cause: your provider or modem)"), "{:?}", s.issues());
+    }
+
+    #[test]
+    fn history_popup_includes_the_running_session_and_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("network_tool-tui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = state();
+        assert!(s.history_lines()[0].contains("not being recorded"));
+        s.history_file = Some(dir.join("history.jsonl"));
+        let (ok, down, now) = (Reach::Ping(3.0), Reach::Down, crate::report::unix_now() - 100);
+        go(&mut s, 5, now, ok, ok, ok);
+        go(&mut s, 20, now + 5, ok, down, down);
+        s.restart();
+        go(&mut s, 5, now + 25, ok, ok, ok);
+        assert!(s.logs.iter().any(|l| l.contains("connection back after 20 s")), "{:?}", s.logs);
+        s.history = Some(s.history_lines());
+        let screen = render(&s, 80, 24);
+        assert!(screen.contains("1 outage of 20 s:") && screen.contains("20 s on Ethernet: your provider or modem"), "{screen}");
+        assert!(s.close_popup() && s.history.is_none());
+        let records = s.tracker.finish();
+        s.store(&records);
+        assert_eq!(history::load(&dir.join("history.jsonl"), 0).unwrap().len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
