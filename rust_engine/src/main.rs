@@ -218,7 +218,9 @@ fn print_report(r: &Report, run: u64, verbose: bool) {
     }
 
     let d = &r.dns;
-    if d.ok {
+    if let (true, Some(name)) = (d.ok, &d.test_name) {
+        println!("[DNS  ] resolver OK: {name} in {:.1} ms{} (target is an IP)", d.elapsed_ms, if d.cached { " (cached)" } else { "" });
+    } else if d.ok {
         println!(
             "[DNS  ] {} in {:.1} ms{} -> {}",
             r.host,
@@ -259,14 +261,17 @@ fn print_report(r: &Report, run: u64, verbose: bool) {
     }
 
     if r.issue_detected {
-        println!("[CHECK] {} issue(s): {}", r.issues.len(), r.issue_summary);
-        if verbose {
-            for i in &r.issues {
-                println!("        [{}] {}", i.level.to_uppercase(), i.message);
-            }
-        }
+        let count = r.issues.iter().filter(|i| network_tool::issues::is_problem(i)).count();
+        println!("[CHECK] {count} issue(s): {}", r.issue_summary);
     } else {
         println!("[CHECK] no issues detected");
+    }
+    for i in &r.issues {
+        if verbose {
+            println!("        [{}] {} -> {}", i.level.to_uppercase(), i.message, i.advice);
+        } else if i.level == "info" {
+            println!("        note: {}", i.message);
+        }
     }
     println!("        total {:.2} s wall (checks ran in parallel)", r.run_ms / 1000.0);
     println!();

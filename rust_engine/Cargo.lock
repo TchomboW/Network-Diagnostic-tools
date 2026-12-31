@@ -972,6 +972,7 @@ name = "network_tool"
 version = "0.3.1"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "futures-util",

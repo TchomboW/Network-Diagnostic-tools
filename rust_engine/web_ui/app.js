@@ -79,7 +79,7 @@ function renderReport(r) {
     // dns
     const dnsCls = d.ok ? ['status-green', 'bar-green'] : ['status-red', 'bar-red'];
     setCard('dns', d.ok ? (d.elapsed_ms || 0).toFixed(1) : 'FAIL',
-        d.ok ? ((d.cached ? 'cached · ' : '') + (d.ips || []).join(', ')) : (d.error || ''),
+        d.ok ? ((d.cached ? 'cached · ' : '') + (d.test_name ? `${d.test_name} lookup · ` : '') + (d.ips || []).join(', ')) : (d.error || ''),
         dnsCls[0], dnsCls[1], Math.min(100, (d.elapsed_ms || 0) / 10));
 
     // tcp
@@ -101,8 +101,8 @@ function renderReport(r) {
 
     // status + banner
     const hasErr = (r.issues || []).some(i => i.level === 'error');
-    const hasWarn = (r.issues || []).length > 0;
-    if (!d.ok || !t.ok || !h.ok || p.received === 0 || hasErr) setStatus('dot-red', 'issues detected');
+    const hasWarn = (r.issues || []).some(i => i.level === 'warning');
+    if (hasErr) setStatus('dot-red', 'issues detected');
     else if (hasWarn) setStatus('dot-yellow', 'degraded');
     else setStatus('dot-green', 'healthy');
 
@@ -112,7 +112,7 @@ function renderReport(r) {
 
 function renderBanner(r) {
     const banner = $('issue-banner');
-    const issues = r.issues || [];
+    const issues = (r.issues || []).filter(i => i.level !== 'info');
     const key = issues.map(i => i.code + i.message).join('|');
     if (!issues.length) {
         banner.className = 'issue-banner hidden';

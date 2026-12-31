@@ -34,10 +34,11 @@ Exit codes: `0` clean · `2` issues detected · `1` usage error.
 | `tcp.rs` | TCP connect latency to a probe port |
 | `http.rs` | status + TTFB (headers), scheme normalization |
 | `speed.rs` | streamed Cloudflare `__down`/`__up` with a hard deadline |
-| `issues.rs` | threshold detection: unreachable, loss, latency, jitter, HTTP class |
+| `issues.rs` | judges all checks together: one finding per cause, with advice |
 | `report.rs` | JSON schema: full `Report` + Go-compatible flat `Metrics` |
 | `tui.rs` | ratatui dashboard: button bar, metric grid, baseline, issues, recommendations, event log |
 | `web.rs` | axum API (`/api/metrics|report|history|set-target|toggle-pause`) + embedded UI |
+| `ai.rs` | "Ask AI": question without target names, Kilo AI request, browser fallback |
 | `bench.rs` | N-run benchmark with min/avg/p95/max table |
 | `config.rs` | target normalization (URL/IPv6/zone/brackets), duration parsing |
 

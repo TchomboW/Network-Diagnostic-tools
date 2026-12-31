@@ -28,7 +28,12 @@ pub struct DnsReport {
     pub ok: bool,
     pub elapsed_ms: f64,
     pub ips: Vec<String>,
+    /// Answered from the cache; `elapsed_ms` is then the last real lookup.
     pub cached: bool,
+    /// Set when the target is an IP address, so another name was looked up to
+    /// test the resolver. `ok`, `elapsed_ms` and `error` describe that lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -68,11 +73,15 @@ pub struct SpeedReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Issue {
-    /// "warning" | "error"
+    /// "info" | "warning" | "error". Info is context, not a problem: it does
+    /// not set `issue_detected`.
     pub level: String,
     /// Stable machine-readable code, e.g. "packet_loss".
     pub code: String,
     pub message: String,
+    /// What to do about it.
+    #[serde(default)]
+    pub advice: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -213,7 +222,7 @@ mod tests {
                 rtts_ms: vec![1.0, 3.0, 2.0],
                 error: None,
             },
-            dns: DnsReport { ok: true, elapsed_ms: 5.0, ips: vec!["1.1.1.1".into()], cached: false, error: None },
+            dns: DnsReport { ok: true, elapsed_ms: 5.0, ips: vec!["1.1.1.1".into()], cached: false, test_name: None, error: None },
             tcp: TcpReport { ok: true, port: 443, elapsed_ms: 10.0, error: None },
             http: HttpReport { ok: true, url: "https://x".into(), status: 200, status_text: "OK".into(), ttfb_ms: 20.0, total_ms: 20.0, error: None },
             speed: SpeedReport { skipped: true, download_mbps: 0.0, upload_mbps: 0.0, download_bytes: 0, upload_bytes: 0, error: None },

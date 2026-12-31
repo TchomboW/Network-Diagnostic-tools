@@ -7,12 +7,14 @@
 //! false packet loss.
 //!
 //! Keys: p = pause/resume, r = run everything now, R = restart session,
-//! g = report, q = quit. Buttons also work with the mouse or Tab + Enter.
+//! g = report, a = ask an AI, q = quit. Buttons also work with the mouse or Tab + Enter.
 
 use crate::{
+    ai,
     engine::{Engine, EngineConfig},
-    issues::{JITTER_WARN_MS, LATENCY_WARN_MS, LOSS_WARN_PCT},
-    report::{Issue, Report, SpeedReport},
+    icmp,
+    issues::{self, JITTER_WARN_MS, LATENCY_WARN_MS, LOSS_WARN_PCT},
+    report::{Issue, PingReport, Report, SpeedReport},
 };
 use ratatui::{
     crossterm::{
@@ -29,7 +31,7 @@ use ratatui::{
     Frame, Terminal,
 };
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,6 +39,10 @@ use tokio::sync::mpsc;
 
 const HISTORY_CAP: usize = 120;
 const LOG_CAP: usize = 100;
+/// Loss, latency and jitter are judged over this many live pings (one minute)...
+const PING_WINDOW: usize = 60;
+/// ...but not before there are this many.
+const PING_WINDOW_MIN: usize = 20;
 const ERROR_CAP: usize = 3;
 /// A speed below this fraction of the baseline is reported as an issue.
 const BASELINE_WARN_RATIO: f64 = 0.75;
@@ -59,8 +65,10 @@ enum Update {
     Checks(Box<Report>),
     SpeedStarted,
     Speed(SpeedReport),
-    /// `None` = unreachable, shown as N/A.
+    /// `None` = no answer.
     Zscaler(Option<f64>),
+    /// Answer to `question`, or why there is none.
+    AiAnswer { question: String, answer: Result<String, String> },
 }
 
 /// UI -> producer. Runs every check immediately, even while paused.
@@ -73,10 +81,14 @@ enum Action {
     Pause,
     Restart,
     Report,
+    AskAi,
+    /// Open the popup's question in the browser instead.
+    AiInBrowser,
     Quit,
 }
 
-const BUTTONS: [Action; 4] = [Action::Pause, Action::Restart, Action::Report, Action::Quit];
+const BUTTONS: [Action; 5] =
+    [Action::Pause, Action::Restart, Action::Report, Action::AskAi, Action::Quit];
 
 #[derive(Default)]
 struct TuiState {
@@ -86,7 +98,8 @@ struct TuiState {
     speed: Option<SpeedReport>,
     /// First successful speed test of the session (down, up) in Mbps.
     baseline: Option<(f64, f64)>,
-    zscaler_ms: Option<f64>,
+    /// `None` = not tested yet, `Some(None)` = no answer.
+    zscaler: Option<Option<f64>>,
     /// Live latency samples, oldest first; `None` = no reply.
     pings: VecDeque<Option<f64>>,
     errors: VecDeque<String>,
@@ -95,6 +108,16 @@ struct TuiState {
     paused: bool,
     focus: usize,
     show_report: bool,
+    /// The "Ask AI" popup while it is open.
+    ai: Option<AiPopup>,
+}
+
+struct AiPopup {
+    question: String,
+    /// `None` while waiting.
+    answer: Option<Result<String, String>>,
+    /// Whether a browser started, once the user asked for one.
+    opened: Option<bool>,
 }
 
 fn push_capped<T>(q: &mut VecDeque<T>, v: T, cap: usize) {
@@ -131,19 +154,25 @@ impl TuiState {
             Update::SpeedStarted => self.activity = Some(("SPEED TEST", Instant::now())),
             Update::Checks(r) => {
                 self.activity = None;
+                // Without an address everything else fails for the same
+                // reason; repeating it would push out older samples.
+                let no_address = !r.dns.ok && r.dns.test_name.is_none();
+                let no_reply = r.issues.iter().any(|i| i.code == "unreachable")
+                    .then(|| format!("no reply to {} probes", r.ping.transmitted));
                 for (name, e) in [
-                    ("ping", &r.ping.error),
                     ("dns", &r.dns.error),
+                    ("ping", &r.ping.error.clone().or(no_reply)),
                     ("tcp", &r.tcp.error),
                     ("http", &r.http.error),
                 ] {
-                    if let Some(e) = e {
+                    if let Some(e) = e.as_ref().filter(|_| name == "dns" || !no_address) {
                         self.error(format!("{name}: {e}"));
                     }
                 }
-                let outcome = if r.issue_detected { r.issue_summary.as_str() } else { "OK" };
-                self.log(format!("{} checked in {:.0} ms: {outcome}", r.host, r.run_ms));
+                let checked = format!("{} checked in {:.0} ms", r.host, r.run_ms);
                 self.latest = Some(*r);
+                let summary = issues::summarize(&self.check_issues());
+                self.log(format!("{checked}: {}", if summary.is_empty() { "OK" } else { &summary }));
             }
             Update::Speed(s) => {
                 self.activity = None;
@@ -165,7 +194,13 @@ impl TuiState {
                 }
                 self.speed = Some(s);
             }
-            Update::Zscaler(ms) => self.zscaler_ms = ms,
+            Update::Zscaler(ms) => self.zscaler = Some(ms),
+            Update::AiAnswer { question, answer } => {
+                // The popup may be closed by now, or hold a newer question.
+                if let Some(p) = self.ai.as_mut().filter(|p| p.question == question) {
+                    p.answer = Some(answer);
+                }
+            }
         }
     }
 
@@ -179,41 +214,80 @@ impl TuiState {
         self.log("session restarted, measuring a new baseline");
     }
 
-    /// Engine issues plus the dashboard-only ones (baseline, Zscaler).
+    /// Ping statistics to show and judge: the last live pings once there are
+    /// enough of them, because the few pings of one check say little.
+    fn ping(&self) -> Option<PingReport> {
+        let check = &self.latest.as_ref()?.ping;
+        let window = self.pings.len().min(PING_WINDOW);
+        let recent = self.pings.iter().skip(self.pings.len() - window);
+        let rtts: Vec<Duration> =
+            recent.flatten().map(|ms| Duration::from_secs_f64(ms / 1000.0)).collect();
+        // The latest check knows best whether the target answers at all.
+        if window < PING_WINDOW_MIN || rtts.is_empty() || check.received == 0 {
+            return Some(check.clone());
+        }
+        Some(icmp::compute_stats(rtts, window as u32, &check.method, None))
+    }
+
+    /// Issues of the latest check, judged with the live ping statistics.
+    fn check_issues(&self) -> Vec<Issue> {
+        match (&self.latest, self.ping()) {
+            (Some(r), Some(ping)) => issues::detect(&Report { ping, ..r.clone() }),
+            _ => vec![],
+        }
+    }
+
+    /// The question for an AI about the current results, once there are any.
+    fn ai_question(&self) -> Option<String> {
+        let report = Report { ping: self.ping()?, ..self.latest.clone()? };
+        let speed = self.speed.as_ref().filter(|s| s.error.is_none());
+        Some(ai::question(&report, &self.issues(), speed.map(|s| (s.download_mbps, s.upload_mbps))))
+    }
+
+    /// Closes an open popup; false when there was none.
+    fn close_popup(&mut self) -> bool {
+        let report = std::mem::take(&mut self.show_report);
+        self.ai.take().is_some() || report
+    }
+
+    /// Check issues plus the dashboard-only ones (speed, baseline, Zscaler).
     fn issues(&self) -> Vec<Issue> {
-        let mut v = self.latest.as_ref().map(|r| r.issues.clone()).unwrap_or_default();
-        let mut warn = |code: &str, message: String| {
-            v.push(Issue { level: "warning".into(), code: code.into(), message })
-        };
-        if let (Some(s), Some((down, up))) = (&self.speed, self.baseline) {
-            for (code, name, now, base) in [
-                ("slow_download", "download", s.download_mbps, down),
-                ("slow_upload", "upload", s.upload_mbps, up),
-            ] {
-                if now > 0.0 && now < base * BASELINE_WARN_RATIO {
-                    warn(code, format!("{name} {now:.1} Mbps is below baseline {base:.1} Mbps"));
+        let mut v = self.check_issues();
+        // Without DNS or any connection these fail too; that is not news.
+        let offline = v.iter().any(|i| i.code == "dns_failure" || i.code == "unreachable");
+        if let Some(s) = &self.speed {
+            if !offline {
+                v.extend(issues::speed_failure(s));
+            }
+            if let Some((down, up)) = self.baseline {
+                for (code, name, now, base) in [
+                    ("slow_download", "download", s.download_mbps, down),
+                    ("slow_upload", "upload", s.upload_mbps, up),
+                ] {
+                    if now > 0.0 && now < base * BASELINE_WARN_RATIO {
+                        v.push(issues::warn(
+                            code,
+                            format!("{name} {now:.1} Mbps is below baseline {base:.1} Mbps"),
+                            "Speed dropped well below baseline: check for other traffic, then press r.",
+                        ));
+                    }
                 }
             }
         }
-        if let Some(ms) = self.zscaler_ms.filter(|ms| *ms > ZSCALER_WARN_MS) {
-            warn("slow_zscaler", format!("Zscaler latency {ms:.0} ms"));
+        match self.zscaler {
+            Some(None) if !offline => v.push(issues::warn(
+                "zscaler_unreachable",
+                "www.zscaler.com did not answer".into(),
+                "Only the public Zscaler website was tested: if other sites work, a filter or proxy may block it.",
+            )),
+            Some(Some(ms)) if ms > ZSCALER_WARN_MS => v.push(issues::warn(
+                "slow_zscaler",
+                format!("www.zscaler.com took {ms:.0} ms"),
+                "Only the public Zscaler website was tested, not your tunnel: compare with HTTP TTFB before blaming Zscaler.",
+            )),
+            _ => {}
         }
         v
-    }
-}
-
-fn advice(code: &str) -> &'static str {
-    match code {
-        "unreachable" => "Target does not answer: check the cable/Wi-Fi, the router and the target itself.",
-        "packet_loss" => "Packets are being lost: check the cable or Wi-Fi signal, then ping your router.",
-        "high_latency" => "Latency is high: look for heavy traffic, a VPN or a distant target.",
-        "high_jitter" => "Latency is unstable: try a wired connection or pause large transfers.",
-        "dns_failure" | "slow_dns" => "DNS is failing or slow: try another resolver such as 1.1.1.1.",
-        "tcp_failure" => "The TCP port did not open: a firewall may block it, or the service is down.",
-        "http_failure" | "http_status" => "The web server is failing: check the URL and the service.",
-        "slow_download" | "slow_upload" => "Speed dropped well below baseline: check for other traffic, then press r.",
-        "slow_zscaler" => "Zscaler is slow: check VPN or proxy routes.",
-        _ => "Press r to re-run the checks and watch the event log.",
     }
 }
 
@@ -235,6 +309,8 @@ pub async fn run(cfg: EngineConfig, interval: Duration, speed_interval: Duration
 
     let schedule = Schedule { interval, speed_interval, speed_enabled };
     let speed_running = Arc::new(AtomicBool::new(false));
+    let ai_client = engine.client().clone();
+    let ai_tx = update_tx.clone();
     tokio::spawn(live_pings(engine.clone(), paused.clone(), speed_running.clone(), update_tx.clone()));
     tokio::spawn(produce(engine, schedule, paused.clone(), speed_running, update_tx, command_rx));
 
@@ -276,7 +352,14 @@ pub async fn run(cfg: EngineConfig, interval: Duration, speed_interval: Duration
 
     state.log("monitoring started");
     let result =
-        event_loop(&mut terminal, &mut state, &mut update_rx, &mut input_rx, &command_tx, &paused).await;
+        event_loop(&mut terminal, &mut state, &mut update_rx, &mut input_rx, &command_tx, &paused, |q| {
+            let (client, tx) = (ai_client.clone(), ai_tx.clone());
+            tokio::spawn(async move {
+                let answer = ai::ask(&client, &q).await;
+                let _ = tx.send(Update::AiAnswer { question: q, answer }).await;
+            });
+        })
+        .await;
 
     release_mouse();
     ratatui::restore();
@@ -366,6 +449,7 @@ async fn event_loop(
     input: &mut mpsc::Receiver<Event>,
     commands: &mpsc::Sender<Command>,
     paused: &AtomicBool,
+    ask: impl Fn(String),
 ) -> io::Result<()> {
     // Keeps the elapsed time in the header moving while a check is running.
     let mut redraw = tokio::time::interval(Duration::from_secs(1));
@@ -388,6 +472,15 @@ async fn event_loop(
         match action {
             Some(Action::Quit) => return Ok(()),
             Some(Action::Report) => state.show_report = true,
+            Some(Action::AskAi) => match state.ai_question() {
+                Some(question) => {
+                    state.log("asking AI");
+                    state.ai = Some(AiPopup { question: question.clone(), answer: None, opened: None });
+                    ask(question);
+                }
+                None => state.log("no results to ask about yet"),
+            },
+            Some(Action::AiInBrowser) => ai_in_browser(state),
             Some(Action::Pause) => {
                 state.paused = !state.paused;
                 paused.store(state.paused, Ordering::Relaxed);
@@ -403,12 +496,24 @@ async fn event_loop(
     }
 }
 
+/// Also copies the question, for when there is no browser or the user prefers
+/// another AI.
+fn ai_in_browser(state: &mut TuiState) {
+    let Some(popup) = &mut state.ai else { return };
+    let mut out = io::stdout();
+    let copy = ai::clipboard_sequence(&popup.question);
+    let _ = out.write_all(copy.as_bytes()).and_then(|()| out.flush());
+    popup.opened = Some(ai::open_browser(&ai::url(&popup.question)));
+}
+
 fn on_key(state: &mut TuiState, k: KeyEvent, commands: &mpsc::Sender<Command>) -> Option<Action> {
     if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
         return Some(Action::Quit);
     }
-    if state.show_report {
-        state.show_report = false;
+    if state.ai.is_some() && k.code == KeyCode::Char('b') {
+        return Some(Action::AiInBrowser);
+    }
+    if state.close_popup() {
         return None;
     }
     match k.code {
@@ -416,6 +521,7 @@ fn on_key(state: &mut TuiState, k: KeyEvent, commands: &mpsc::Sender<Command>) -
         KeyCode::Char('p') => return Some(Action::Pause),
         KeyCode::Char('R') => return Some(Action::Restart),
         KeyCode::Char('g') => return Some(Action::Report),
+        KeyCode::Char('a') => return Some(Action::AskAi),
         KeyCode::Enter | KeyCode::Char(' ') => return Some(BUTTONS[state.focus]),
         KeyCode::Tab | KeyCode::Right => state.focus = (state.focus + 1) % BUTTONS.len(),
         KeyCode::BackTab | KeyCode::Left => {
@@ -431,8 +537,7 @@ fn on_key(state: &mut TuiState, k: KeyEvent, commands: &mpsc::Sender<Command>) -
 }
 
 fn on_click(state: &mut TuiState, root: Rect, at: Position) -> Option<Action> {
-    if state.show_report {
-        state.show_report = false;
+    if state.close_popup() {
         return None;
     }
     let i = button_rects(root).iter().position(|r| r.contains(at))?;
@@ -443,9 +548,9 @@ fn on_click(state: &mut TuiState, root: Rect, at: Position) -> Option<Action> {
 // ---- drawing ---------------------------------------------------------------
 
 /// The button bar is always the second row of the screen.
-fn button_rects(root: Rect) -> [Rect; 4] {
+fn button_rects(root: Rect) -> [Rect; 5] {
     let row = Rect { y: root.y + 1, height: 1, ..root }.intersection(root);
-    Layout::horizontal([Constraint::Fill(1); 4]).spacing(1).areas(row)
+    Layout::horizontal([Constraint::Fill(1); 5]).spacing(1).areas(row)
 }
 
 fn color_for(v: f64, warn: f64) -> Color {
@@ -485,8 +590,7 @@ fn metrics(state: &TuiState, graph: usize) -> [(&'static str, Line<'static>); 10
     let (mut latency, mut jitter, mut loss) = (na(), na(), na());
     let (mut tcp, mut dns, mut http) = (na(), na(), na());
     let mut tcp_label = "TCP";
-    if let Some(r) = &state.latest {
-        let p = &r.ping;
+    if let (Some(r), Some(p)) = (&state.latest, state.ping()) {
         if p.received > 0 {
             // Newest live reply; the last full check until one arrives.
             let now = state.pings.back().copied().flatten().unwrap_or(p.avg_ms);
@@ -524,13 +628,18 @@ fn metrics(state: &TuiState, graph: usize) -> [(&'static str, Line<'static>); 10
         };
         dns = if r.dns.ok {
             let ip = r.dns.ips.first().cloned().unwrap_or_default();
+            let ip = r.dns.test_name.clone().unwrap_or(ip);
             let cached = if r.dns.cached { " (cached)" } else { "" };
             value(format!("{:.1} ms", r.dns.elapsed_ms), Color::Yellow, format!("{ip}{cached}"))
         } else {
             failed()
         };
         http = if r.http.ok {
-            let color = if r.http.status >= 400 { Color::Red } else { Color::Magenta };
+            let color = match r.http.status {
+                500.. => Color::Red,
+                400.. => Color::Yellow,
+                _ => Color::Magenta,
+            };
             value(format!("{:.1} ms", r.http.ttfb_ms), color, format!("{} {}", r.http.status, r.http.status_text))
         } else {
             failed()
@@ -550,9 +659,13 @@ fn metrics(state: &TuiState, graph: usize) -> [(&'static str, Line<'static>); 10
     };
     let download = speed(|s| s.download_mbps, state.baseline.map(|b| b.0), Color::Cyan);
     let upload = speed(|s| s.upload_mbps, state.baseline.map(|b| b.1), Color::Green);
-    let zscaler = state.zscaler_ms.map_or_else(na, |ms| {
-        value(format!("{ms:.0} ms"), color_for(ms, ZSCALER_WARN_MS), bar(ms, ZSCALER_WARN_MS))
-    });
+    let zscaler = match state.zscaler {
+        None => na(),
+        Some(None) => failed(),
+        Some(Some(ms)) => {
+            value(format!("{ms:.0} ms"), color_for(ms, ZSCALER_WARN_MS), bar(ms, ZSCALER_WARN_MS))
+        }
+    };
     let baseline = state.baseline.map_or_else(na, |(down, up)| {
         Line::from(format!("DL {down:.1} / UL {up:.1} Mbps").cyan())
     });
@@ -621,11 +734,14 @@ fn draw(f: &mut Frame, state: &TuiState) {
         log,
     );
 
-    let hint = " p pause · r run now · R restart · g report · q quit · Tab/Enter or mouse for buttons";
+    let hint = " p pause · r run now · R restart · g report · a ask AI · q quit · Tab/Enter or mouse";
     f.render_widget(Paragraph::new(hint).dim(), footer);
 
     if state.show_report {
         draw_report(f, root, state);
+    }
+    if let Some(popup) = &state.ai {
+        draw_ai(f, root, popup);
     }
 }
 
@@ -653,6 +769,7 @@ fn draw_buttons(f: &mut Frame, root: Rect, state: &TuiState) {
             Action::Pause => "Pause",
             Action::Restart => "Restart",
             Action::Report => "Generate Report",
+            Action::AskAi | Action::AiInBrowser => "Ask AI",
             Action::Quit => "Quit",
         };
         let style = if i == state.focus {
@@ -702,9 +819,13 @@ fn draw_findings(f: &mut Frame, issues_area: Rect, advice_area: Rect, state: &Tu
     } else {
         let mut seen = Vec::new();
         for i in &issues {
-            let color = if i.level == "error" { Color::Red } else { Color::Yellow };
+            let color = match i.level.as_str() {
+                "error" => Color::Red,
+                "info" => Color::Cyan,
+                _ => Color::Yellow,
+            };
             found.push(Line::from(i.message.clone().fg(color)));
-            let tip = advice(&i.code);
+            let tip = i.advice.as_str();
             if !seen.contains(&tip) {
                 seen.push(tip);
                 todo.push(Line::from(format!("- {tip}").yellow()));
@@ -714,6 +835,42 @@ fn draw_findings(f: &mut Frame, issues_area: Rect, advice_area: Rect, state: &Tu
     let wrap = Wrap { trim: true };
     f.render_widget(Paragraph::new(found).wrap(wrap).block(panel("POTENTIAL ISSUES")), issues_area);
     f.render_widget(Paragraph::new(todo).wrap(wrap).block(panel("RECOMMENDATIONS")), advice_area);
+}
+
+fn popup_area(root: Rect, height: u16) -> Rect {
+    let (width, height) = (root.width.min(84), root.height.min(height));
+    Rect {
+        x: root.x + (root.width - width) / 2,
+        y: root.y + (root.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+fn draw_ai(f: &mut Frame, root: Rect, popup: &AiPopup) {
+    let mut lines = match &popup.answer {
+        None => vec![Line::from(format!("Asking {}...", ai::PROVIDER).cyan())],
+        Some(Ok(answer)) => vec![Line::from(answer.as_str())],
+        Some(Err(reason)) => vec![
+            Line::from(format!("No answer: {reason}.").yellow()),
+            Line::from("You can ask any other AI this:"),
+            Line::default(),
+            Line::from(popup.question.as_str()),
+        ],
+    };
+    lines.push(Line::default());
+    lines.push(match popup.opened {
+        None => Line::from("b = ask Google AI in the browser · any other key closes".bold()),
+        Some(true) => Line::from("Opening the browser. The question is also copied.".green()),
+        Some(false) => Line::from("No browser here. The question is copied if your terminal allows it.".yellow()),
+    });
+    lines.push(Line::from(
+        "AI can be wrong. Sent: measurements only, not your target's name or address. The service may log them.".dark_gray(),
+    ));
+    let area = popup_area(root, 16);
+    f.render_widget(Clear, area);
+    let title = format!("ASK AI ({})", ai::PROVIDER);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(panel(&title)), area);
 }
 
 fn draw_report(f: &mut Frame, root: Rect, state: &TuiState) {
@@ -736,14 +893,7 @@ fn draw_report(f: &mut Frame, root: Rect, state: &TuiState) {
     lines.extend(issues.iter().map(|i| Line::from(format!("Issue: {}", i.message).yellow())));
     lines.extend(state.errors.iter().map(|e| Line::from(format!("Error: {e}").red())));
 
-    let width = root.width.min(84);
-    let height = root.height.min(lines.len() as u16 + 2);
-    let area = Rect {
-        x: root.x + (root.width - width) / 2,
-        y: root.y + (root.height - height) / 2,
-        width,
-        height,
-    };
+    let area = popup_area(root, lines.len() as u16 + 2);
     f.render_widget(Clear, area);
     f.render_widget(Paragraph::new(lines).block(panel("REPORT (any key to close)")), area);
 }
@@ -764,7 +914,7 @@ mod tests {
                 method: "icmp".into(), transmitted: 4, received: 4, loss_pct: 0.0,
                 min_ms: 10.0, avg_ms: 12.0, max_ms: 15.0, jitter_ms: 1.0, rtts_ms: vec![], error: None,
             },
-            dns: DnsReport { ok: true, elapsed_ms: 5.0, ips: vec!["192.0.2.1".into()], cached: false, error: None },
+            dns: DnsReport { ok: true, elapsed_ms: 5.0, ips: vec!["192.0.2.1".into()], cached: false, test_name: None, error: None },
             tcp: TcpReport { ok: true, port: 443, elapsed_ms: 10.0, error: None },
             http: HttpReport {
                 ok: true, url: "https://example.com".into(), status: 200, status_text: "OK".into(),
@@ -794,8 +944,8 @@ mod tests {
         t.backend().to_string()
     }
 
-    const SECTIONS: [&str; 19] = [
-        "Pause", "Restart", "Generate Report", "Quit", "LATENCY", "JITTER", "PACKET LOSS", "TCP (443)",
+    const SECTIONS: [&str; 20] = [
+        "Pause", "Restart", "Generate Report", "Ask AI", "Quit", "LATENCY", "JITTER", "PACKET LOSS", "TCP (443)",
         "DNS RESOLUTION", "HTTP TTFB", "DOWNLOAD", "UPLOAD", "ZSCALER", "BASELINE", "ERROR SAMPLES",
         "POTENTIAL ISSUES", "RECOMMENDATIONS", "Event Log", "192.0.2.1",
     ];
@@ -897,5 +1047,104 @@ mod tests {
             let screen = render(&s, w, h);
             assert!(screen.contains("80.0 ms") && screen.contains("▂×█"), "{screen}");
         }
+    }
+
+    #[test]
+    fn loss_and_jitter_are_judged_over_many_live_pings() {
+        let mut s = state();
+        let mut r = report();
+        r.ping.received = 3;
+        r.ping.loss_pct = 25.0;
+        s.apply(Update::Checks(Box::new(r)));
+        assert_eq!(s.issues()[0].code, "packet_loss");
+
+        for _ in 0..PING_WINDOW_MIN {
+            s.apply(Update::Ping(Some(10.0)));
+        }
+        assert!(s.issues().is_empty(), "live pings show no loss: {:?}", s.issues());
+
+        for _ in 0..5 {
+            s.apply(Update::Ping(None));
+        }
+        assert_eq!(s.issues()[0].level, "error");
+        assert!(render(&s, 140, 50).contains("20/25 replies"));
+
+        // Old samples leave the window.
+        for _ in 0..PING_WINDOW {
+            s.apply(Update::Ping(Some(10.0)));
+        }
+        assert!(s.issues().is_empty());
+    }
+
+    #[test]
+    fn failed_speed_and_zscaler_tests_are_issues() {
+        let mut s = state();
+        s.apply(Update::Checks(Box::new(report())));
+        s.apply(Update::Speed(SpeedReport { error: Some("download: x".into()), ..speed(0.0, 0.0) }));
+        s.apply(Update::Zscaler(None));
+        let codes: Vec<String> = s.issues().into_iter().map(|i| i.code).collect();
+        assert_eq!(codes, ["speed_failure", "zscaler_unreachable"]);
+        assert!(!render(&s, 140, 50).contains("looks stable"));
+    }
+
+    #[test]
+    fn dns_failure_takes_one_error_sample() {
+        let mut s = state();
+        let mut r = report();
+        r.dns.ok = false;
+        r.dns.error = Some("no such host".into());
+        r.tcp.error = Some("no such host".into());
+        r.http.error = Some("no such host".into());
+        s.apply(Update::Checks(Box::new(r)));
+        assert_eq!(s.errors.len(), 1);
+    }
+
+    #[test]
+    fn ai_popup_shows_the_question_and_closes_on_click() {
+        let mut s = state();
+        assert!(s.ai_question().is_none(), "nothing to ask before the first check");
+        let mut r = report();
+        r.http.status = 503;
+        s.apply(Update::Checks(Box::new(r)));
+        s.apply(Update::Speed(speed(100.0, 50.0)));
+        let question = s.ai_question().unwrap();
+        assert!(question.contains("HTTP status 503") && question.contains("100 Mbps down"));
+        assert!(!question.contains("example.com"), "{question}");
+
+        let popup = |answer, opened| Some(AiPopup { question: question.clone(), answer, opened });
+        let long = "word ".repeat(140);
+        for (answer, opened, shown) in [
+            (None, None, "Asking Kilo AI"),
+            (Some(Ok("Restart it.".to_string())), None, "Restart it."),
+            (Some(Ok(long)), Some(true), "Opening the browser"),
+            (Some(Err("busy".to_string())), Some(false), "HTTP status 503"),
+        ] {
+            s.ai = popup(answer, opened);
+            for (w, h) in [(140, 50), (80, 24)] {
+                let screen = render(&s, w, h);
+                assert!(screen.contains(shown) && screen.contains("AI can be wrong"), "{screen}");
+            }
+            render(&s, 5, 2);
+            assert_eq!(on_click(&mut s, Rect::new(0, 0, 80, 24), Position::new(0, 1)), None);
+            assert!(s.ai.is_none());
+        }
+    }
+
+    #[test]
+    fn ai_answers_only_reach_the_popup_that_asked() {
+        let mut s = state();
+        let answer = |q: &str| Update::AiAnswer { question: q.into(), answer: Ok("x".into()) };
+        s.apply(answer("old"));
+        assert!(s.ai.is_none(), "a late answer must not reopen the popup");
+        s.ai = Some(AiPopup { question: "new".into(), answer: None, opened: None });
+        s.apply(answer("old"));
+        assert!(s.ai.as_ref().unwrap().answer.is_none());
+        s.apply(answer("new"));
+        assert!(s.ai.as_ref().unwrap().answer.is_some());
+
+        let (tx, _rx) = mpsc::channel(1);
+        assert_eq!(on_key(&mut s, KeyCode::Char('b').into(), &tx), Some(Action::AiInBrowser));
+        assert_eq!(on_key(&mut s, KeyCode::Char('q').into(), &tx), None);
+        assert!(s.ai.is_none());
     }
 }

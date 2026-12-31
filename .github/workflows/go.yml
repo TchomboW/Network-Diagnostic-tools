@@ -46,6 +46,9 @@ jobs:
       - name: Vet
         run: go vet ./cmd/...
 
+      - name: Issue rule tests (race detector)
+        run: go test -race ./cmd
+
       - name: Utils tests (race detector)
         working-directory: utils
         run: go test -race ./...

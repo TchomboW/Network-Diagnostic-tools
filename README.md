@@ -12,6 +12,23 @@ This repo ships **three implementations**:
 
 The retired v0.1.0 Go original remains in git history and in the [v0.1.0 release](https://github.com/TchomboW/Network-Diagnostic-tools/releases/tag/v0.1.0).
 
+## Unreleased
+
+**New: Ask AI** — press `a` in `--tui` for a short AI conclusion, shown in the dashboard. No account, key or local model needed: it uses the free models of the Kilo AI Gateway, which may log questions and use them to improve services. If that is unavailable, press `b` to open the same question in Google AI Mode, or paste it into any other AI. The question contains measurements and findings, never the target's name or address. Nothing is sent until you press `a`.
+
+**More accurate issues and recommendations** (Rust and Go engines)
+
+- One cause gives one issue: a name that does not resolve no longer also reports ping, TCP and HTTP failures
+- A host that blocks ping but answers TCP or HTTP is a note, not "unreachable"
+- A 4xx answer from a bare host is a note, because the server works; for an explicit URL it is still an issue
+- A single lost ping is only a warning. `--tui` judges loss, latency and jitter over up to 60 live pings
+- Failed speed tests are reported, and so is a failed Zscaler website test in `--tui`
+- For public IP targets the resolver is tested with a lookup of `example.com`; before, DNS was not tested at all
+- Rust: recommendations depend on the actual error, and are in the JSON as `advice`
+- Go: public IP targets are checked over `https`, and HTTP/2 is allowed. The default target `8.8.8.8` no longer fails its HTTP check
+
+Notes (`level: "info"` in the Rust JSON, `notes` in the Go JSON) do not affect the exit code, so some checks that used to exit `2` now exit `0`.
+
 ## What's new in v0.3.1
 
 - **Smoother latency graph:** `--tui` now pings the target every second for the latency number and graph, instead of adding one averaged point per full check (every 5 seconds). The graph uses the full panel width, a missed reply shows as `×`, and it pauses during the speed test.
@@ -73,7 +90,7 @@ network_tool [OPTIONS]
 Modes (pick one):
   (default)            one diagnostic run, then exit
   --watch              keep running every --interval (or --duration Ns then exit)
-  --tui                interactive terminal dashboard (p pause · r run now · R restart · g report · q quit)
+  --tui                interactive terminal dashboard (p pause · r run now · R restart · g report · a ask AI · q quit)
   --web [--port P]     browser dashboard at http://localhost:P (default 8080)
   --bench N            run N full diagnostics, print min/avg/p95/max timing table
 
@@ -125,8 +142,33 @@ network_tool --tui --speed-interval 1m     # speed test every minute
 | `r` | run every check now |
 | `R` | restart the session and measure a new baseline |
 | `g` | show the report |
+| `a` | ask an AI about the results (`b` in the popup: ask in the browser instead) |
 | `q` | quit |
 | Tab / arrows + Enter, or mouse | use the buttons |
+
+#### Ask AI
+
+Press `a` once the first results are in. Example for a server with a closed port:
+
+> The host is reachable, but port 443 is actively refusing connections, most likely because no service is listening there or a firewall is rejecting it. Check the server's web service status and whether it is bound to port 443.
+
+- **Sent:** timings, loss, status codes, speed and the names of the findings, only when you press `a`. The target's name, address and URL and the raw error texts are left out.
+- **Service:** the free models of the [Kilo AI Gateway](https://kilo.ai/docs/gateway). They may log questions and use them to improve services, are limited per IP address, and can change or end at any time.
+- **No answer?** The popup shows the reason and the question. Press `b` to open it in Google AI Mode (the question is also copied), or paste it into any AI.
+- AI answers can be wrong. The built-in issues and recommendations work offline and do not use AI.
+
+#### How issues are judged
+
+| Finding | Rule (Rust engine) |
+|---|---|
+| Unreachable | error if ping, TCP and HTTP all get no answer; if only ping fails, a note |
+| Packet loss | error from 5 % with at least 2 lost pings, otherwise a warning |
+| Latency / jitter | warning above 200 ms / 50 ms |
+| DNS | error if it fails, warning above 500 ms |
+| TCP | error if the port does not open |
+| HTTP | error if it fails or answers 5xx; 4xx is a warning for an explicit URL, a note for a bare host |
+| Speed | warning if the test fails; in `--tui` also below 75 % of the baseline |
+| Zscaler website (`--tui`) | warning if it fails or takes over 2000 ms |
 
 ### Web dashboard API
 
@@ -159,7 +201,7 @@ Flags: `-target -count -interval -duration -timeout -speed-timeout -once -json -
 
 Measured 2026-12-08 (M2 Max, example.com): full run **3.7 s** (speed-test dominated), `-no-speed` run **0.06 s** — vs the v0.1.0 Go original's sequential checks. On a target with slow HTTP/DNS the gap widens: the old engine paid the *sum* of every check, the new one only the *max*.
 
-Tests: `cd utils && go test -race ./...` (DNS cache suite, race-detector clean) + `go vet ./cmd/...`. CI (`.github/workflows/go.yml`) builds, vets, and race-tests both engines' entry points on push/PR.
+Tests: `go test -race ./cmd` (issue rules) + `cd utils && go test -race ./...` (DNS cache suite, race-detector clean) + `go vet ./cmd/...`. CI (`.github/workflows/go.yml`) builds, vets, and race-tests both engines' entry points on push/PR.
 
 ## Python minimal checker (`network-diagnostic.py`)
 

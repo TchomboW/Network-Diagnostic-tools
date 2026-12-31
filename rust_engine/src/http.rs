@@ -17,6 +17,20 @@ pub fn http_url(target: &str) -> String {
     }
 }
 
+/// reqwest only says "error sending request"; add the underlying cause.
+pub fn describe(e: &reqwest::Error) -> String {
+    let mut cause = std::error::Error::source(e);
+    let mut root = None;
+    while let Some(c) = cause {
+        root = Some(c.to_string());
+        cause = c.source();
+    }
+    match root {
+        Some(root) => format!("{e}: {root}"),
+        None => e.to_string(),
+    }
+}
+
 pub async fn check(client: &reqwest::Client, url: &str, timeout: Duration) -> HttpReport {
     let start = Instant::now();
     let send = tokio::time::timeout(timeout, client.get(url).send());
@@ -46,7 +60,7 @@ pub async fn check(client: &reqwest::Client, url: &str, timeout: Duration) -> Ht
             status_text: String::new(),
             ttfb_ms: 0.0,
             total_ms: round2(start.elapsed().as_secs_f64() * 1000.0),
-            error: Some(e.to_string()),
+            error: Some(describe(&e)),
         },
         Err(_) => HttpReport {
             ok: false,

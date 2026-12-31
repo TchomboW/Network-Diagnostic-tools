@@ -14,6 +14,7 @@ import (
 	"flag"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"math"
 	"net"
@@ -61,7 +62,9 @@ type DNSResult struct {
 	ResolveMs float64  `json:"resolve_ms"`
 	Cached    bool     `json:"cached"`
 	IPs       []string `json:"ips,omitempty"`
-	Error     string   `json:"error,omitempty"`
+	// TestName is set for IP targets: the name looked up to test the resolver.
+	TestName string `json:"test_name,omitempty"`
+	Error    string `json:"error,omitempty"`
 }
 
 type TCPResult struct {
@@ -97,6 +100,7 @@ type Report struct {
 	HTTP      HTTPResult  `json:"http"`
 	Speed     SpeedResult `json:"speed"`
 	Issues    []string    `json:"issues"`
+	Notes     []string    `json:"notes,omitempty"` // context, not problems
 }
 
 type runCfg struct {
@@ -242,8 +246,8 @@ func splitTarget(t string) (host, url string) {
 		h = h[:strings.Index(h, ":")] // strip port (IPv6 literals start with '[')
 	}
 	if url == "" {
-		if net.ParseIP(h) != nil {
-			url = "http://" + h // no cert sanity for bare IPs
+		if net.ParseIP(h) != nil && !wantsResolverTest(h) {
+			url = "http://" + h // local devices rarely have a valid certificate
 		} else {
 			url = "https://" + h
 		}
@@ -280,9 +284,11 @@ func runDiagnosticsParallel(target string, cfg runCfg) Report {
 		tcpRes  TCPResult
 		httpRes HTTPResult
 		spdRes  SpeedResult
+		testRes *DNSResult
 		wg      sync.WaitGroup
 	)
-	wg.Add(3)
+	wg.Add(4)
+	go func() { defer wg.Done(); testRes = runResolverTest(host) }()
 	go func() { defer wg.Done(); pingRes = runPing(host, ip, cfg.count, cfg.timeout) }()
 	go func() { defer wg.Done(); tcpRes = runTCPCheck(ip, 443, cfg.timeout) }()
 	go func() { defer wg.Done(); httpRes = runHTTPCheck(url, cfg.timeout) }()
@@ -293,6 +299,10 @@ func runDiagnosticsParallel(target string, cfg runCfg) Report {
 		spdRes = SpeedResult{}
 	}
 	wg.Wait()
+	if testRes != nil {
+		dnsRes = *testRes
+		dnsRes.IPs = []string{host}
+	}
 
 	rep := Report{
 		Engine:    "go",
@@ -306,34 +316,8 @@ func runDiagnosticsParallel(target string, cfg runCfg) Report {
 		HTTP:      httpRes,
 		Speed:     spdRes,
 	}
-	rep.Issues = buildIssues(&rep, cfg.noSpeed)
+	rep.Issues, rep.Notes = judge(&rep, cfg.noSpeed)
 	return rep
-}
-
-func buildIssues(rep *Report, noSpeed bool) []string {
-	iss := []string{} // empty array, never null — JSON consumers expect []
-	if !rep.DNS.OK {
-		iss = append(iss, "DNS resolution failed")
-	}
-	switch {
-	case rep.Ping.Sent > 0 && rep.Ping.Received == 0:
-		iss = append(iss, fmt.Sprintf("ping 100%% loss (%s)", rep.Ping.Mode))
-	case rep.Ping.LossPct > 0:
-		iss = append(iss, fmt.Sprintf("ping %.1f%% loss", rep.Ping.LossPct))
-	}
-	if !rep.TCP.OK {
-		iss = append(iss, fmt.Sprintf("TCP :%d unreachable", rep.TCP.Port))
-	}
-	if rep.HTTP.Error != "" || rep.HTTP.Status >= 500 {
-		iss = append(iss, "HTTP request failed")
-	}
-	if !noSpeed && rep.Speed.DownloadMbps <= 0 {
-		iss = append(iss, "speed test failed")
-	}
-	if rep.Ping.JitterMs > jitterIssueMs {
-		iss = append(iss, fmt.Sprintf("jitter %.0fms exceeds %.0fms", rep.Ping.JitterMs, jitterIssueMs))
-	}
-	return iss
 }
 
 // ---------- checks ----------
@@ -357,6 +341,17 @@ func runDNSReport(host string) DNSResult {
 		}
 	}
 	return DNSResult{OK: true, ResolveMs: elapsed, Cached: cached, IPs: ips}
+}
+
+// runResolverTest looks up a known name when the target is a public IP
+// address; nil when the target does not need it.
+func runResolverTest(host string) *DNSResult {
+	if !wantsResolverTest(host) {
+		return nil
+	}
+	res := runDNSReport(resolverTestName)
+	res.TestName = resolverTestName
+	return &res
 }
 
 func firstIP(d DNSResult, fallback string) string {
@@ -475,6 +470,7 @@ func runTCPCheck(ip string, port int, timeout time.Duration) TCPResult {
 var defaultTransport = &http.Transport{
 	Proxy:                 http.ProxyFromEnvironment,
 	DialContext:           (&net.Dialer{Timeout: 30 * time.Second}).DialContext,
+	ForceAttemptHTTP2:     true, // a custom DialContext turns it off; some servers need it
 	IdleConnTimeout:       90 * time.Second,
 	TLSHandshakeTimeout:   10 * time.Second,
 	ExpectContinueTimeout: 1 * time.Second,
@@ -506,6 +502,13 @@ func runHTTPCheck(url string, timeout time.Duration) HTTPResult {
 	return res
 }
 
+func (s *SpeedResult) addError(e string) {
+	if s.Error != "" {
+		e = s.Error + "; " + e
+	}
+	s.Error = e
+}
+
 // runSpeedCheck streams fixed-size payloads from Cloudflare with a hard
 // deadline per direction — a stalled link can no longer hang a run.
 func runSpeedCheck(downBytes, upBytes int, deadline time.Duration) SpeedResult {
@@ -520,6 +523,11 @@ func runSpeedCheck(downBytes, upBytes int, deadline time.Duration) SpeedResult {
 		res.Error = "download: " + err.Error()
 		return res
 	}
+	if resp.StatusCode >= 400 {
+		resp.Body.Close()
+		res.Error = "download: HTTP " + resp.Status
+		return res
+	}
 	var got int
 	buf := make([]byte, 32768)
 	t0 := time.Now()
@@ -527,6 +535,9 @@ func runSpeedCheck(downBytes, upBytes int, deadline time.Duration) SpeedResult {
 		n, rerr := resp.Body.Read(buf)
 		got += n
 		if rerr != nil {
+			if rerr != io.EOF {
+				res.Error = "download: " + rerr.Error()
+			}
 			break
 		}
 	}
@@ -544,10 +555,14 @@ func runSpeedCheck(downBytes, upBytes int, deadline time.Duration) SpeedResult {
 	t1 := time.Now()
 	resp2, err := (&http.Client{Transport: defaultTransport}).Do(req2)
 	if err != nil {
-		res.Error = strings.TrimSpace(res.Error + "; upload: " + err.Error())
+		res.addError("upload: " + err.Error())
 		return res
 	}
 	resp2.Body.Close()
+	if resp2.StatusCode >= 400 {
+		res.addError("upload: HTTP " + resp2.Status)
+		return res
+	}
 	if upElapsed := time.Since(t1).Seconds(); upElapsed > 0 {
 		res.UploadMbps = round2(float64(upBytes) * 8 / 1e6 / upElapsed)
 	}
@@ -617,7 +632,11 @@ func printReport(rep *Report, verbose bool) {
 		if d.Cached {
 			cached = " (cached)"
 		}
-		fmt.Printf("[DNS  ] %s in %.1f ms -> %s%s\n", rep.Target, d.ResolveMs, strings.Join(d.IPs, ", "), cached)
+		name := rep.Target
+		if d.TestName != "" {
+			name = "resolver test " + d.TestName
+		}
+		fmt.Printf("[DNS  ] %s in %.1f ms -> %s%s\n", name, d.ResolveMs, strings.Join(d.IPs, ", "), cached)
 	} else {
 		fmt.Printf("[DNS  ] FAILED: %s\n", d.Error)
 	}
@@ -647,6 +666,9 @@ func printReport(rep *Report, verbose bool) {
 		fmt.Println("[CHECK] no issues")
 	} else {
 		fmt.Printf("[CHECK] %d issue(s): %s\n", len(rep.Issues), strings.Join(rep.Issues, "; "))
+	}
+	for _, n := range rep.Notes {
+		fmt.Printf("        note: %s\n", n)
 	}
 	if verbose {
 		fmt.Printf("        dns cache stats: %v\n", dnsCache.GetStats())
@@ -744,28 +766,24 @@ func runMetricsParallel(target string) Metrics {
 		tcpRes  TCPResult
 		httpRes HTTPResult
 		spdRes  SpeedResult
+		testRes *DNSResult
 		wg      sync.WaitGroup
 	)
-	wg.Add(4)
+	wg.Add(5)
+	go func() { defer wg.Done(); testRes = runResolverTest(host) }()
 	go func() { defer wg.Done(); pingRes = runPing(host, ip, 1, 3*time.Second) }()
 	go func() { defer wg.Done(); tcpRes = runTCPCheck(ip, 443, 3*time.Second) }()
 	go func() { defer wg.Done(); httpRes = runHTTPCheck(url, 5*time.Second) }()
 	go func() { defer wg.Done(); spdRes = runSpeedCheck(1000000, 128*1024, 8*time.Second) }()
 	wg.Wait()
+	if testRes != nil {
+		dnsRes = *testRes
+		dnsRes.IPs = []string{host}
+	}
 
-	var issues []string
-	if !dnsRes.OK {
-		issues = append(issues, "DNS failed")
-	}
-	if pingRes.Received == 0 {
-		issues = append(issues, "ICMP unreachable")
-	}
-	if !tcpRes.OK {
-		issues = append(issues, "TCP/443 failed")
-	}
-	if httpRes.Error != "" || httpRes.Status >= 500 {
-		issues = append(issues, "HTTP failed")
-	}
+	issues, _ := judge(&Report{
+		Target: target, DNS: dnsRes, Ping: pingRes, TCP: tcpRes, HTTP: httpRes, Speed: spdRes,
+	}, false)
 
 	m.Latency = pingRes.AvgMs
 	m.Jitter = pingRes.JitterMs
