@@ -67,6 +67,7 @@ body {
 .controls button:hover { filter: brightness(1.15); }
 .controls button.secondary { background: var(--bg-tertiary); border: 1px solid var(--border); }
 .controls button.paused { background: var(--yellow); color: #0d1117; }
+.network { color: var(--cyan); font-weight: 600; }
 .run-info { color: var(--text-secondary); font-size: 12px; margin-left: auto; }
 
 .issue-banner {

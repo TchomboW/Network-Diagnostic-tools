@@ -5,7 +5,7 @@
 use crate::{
     config::normalize_host,
     dns::{self, DnsCache},
-    http, icmp, issues,
+    http, icmp, issues, link,
     report::{self, round2, DnsReport, HttpReport, PingReport, Report, SpeedReport, TcpReport},
     speed, tcp,
 };
@@ -123,6 +123,7 @@ impl Engine {
         let client = self.client.clone();
 
         // Independent checks start immediately…
+        let network_fut = tokio::spawn(tokio::time::timeout(cfg.timeout, tokio::task::spawn_blocking(link::current)));
         let dns_fut = {
             let host = host.clone();
             tokio::spawn(async move { dns::resolve(&host, &cache, cfg.timeout).await })
@@ -186,12 +187,16 @@ impl Engine {
             None => skipped_speed("skipped"),
         };
 
+        // Unknown if it panicked or took too long.
+        let network = network_fut.await.ok().and_then(Result::ok).and_then(Result::ok).flatten();
+
         let run_ms = start.elapsed().as_secs_f64() * 1000.0;
         let mut report = Report {
             timestamp: report::utc_now_rfc3339(),
             target: target.to_string(),
             host: host.clone(),
             run_ms: round2(run_ms),
+            network,
             ping: ping_rep,
             dns: dns_rep,
             tcp: tcp_rep,

@@ -3,6 +3,7 @@
 //! `Report` is the full nested structure; `FlatMetrics` is the legacy shape
 //! served by `/api/metrics` for compatibility with the original web dashboard.
 
+use crate::link::Link;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -93,6 +94,9 @@ pub struct Report {
     pub host: String,
     /// Wall time of the whole parallel run, milliseconds.
     pub run_ms: f64,
+    /// The connection in use (Wi-Fi, Ethernet, ...); `None` if there is none.
+    #[serde(default)]
+    pub network: Option<Link>,
     pub ping: PingReport,
     pub dns: DnsReport,
     pub tcp: TcpReport,
@@ -210,6 +214,7 @@ mod tests {
             target: "8.8.8.8".into(),
             host: "8.8.8.8".into(),
             run_ms: 1.0,
+            network: None,
             ping: PingReport {
                 method: "icmp".into(),
                 transmitted: 4,

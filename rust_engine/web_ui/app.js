@@ -107,7 +107,15 @@ function renderReport(r) {
     else setStatus('dot-green', 'healthy');
 
     renderBanner(r);
+    $('network').textContent = networkLabel(r.network);
     $('run-info').textContent = `run ${r.timestamp} · total ${(r.run_ms / 1000).toFixed(1)}s`;
+}
+
+// { kind: 'ethernet', name: 'eth0' } -> "Ethernet (eth0)"
+function networkLabel(n) {
+    if (!n) return 'No connection found';
+    const label = { wifi: 'Wi-Fi', ethernet: 'Ethernet', mobile: 'Mobile', vpn: 'VPN' }[n.kind] || 'Other';
+    return !n.name || n.name.toLowerCase() === label.toLowerCase() ? label : `${label} (${n.name})`;
 }
 
 function renderBanner(r) {

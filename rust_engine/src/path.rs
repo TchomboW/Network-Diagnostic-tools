@@ -4,7 +4,7 @@
 //! Every step counts as alive when it answers a ping *or* a TCP connection
 //! (a refused one is an answer too), because many hosts block ping.
 
-use crate::{engine::Engine, http, icmp, issues::LATENCY_WARN_MS, report::unix_now};
+use crate::{engine::Engine, http, icmp, issues::LATENCY_WARN_MS, link::{self, LinkKind}, report::unix_now};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
@@ -21,7 +21,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Start the next way to test a host if there is no answer by then.
 const HEDGE: Duration = Duration::from_millis(400);
 /// How long a router address is trusted while the router answers...
-const GATEWAY_TTL: Duration = Duration::from_secs(30);
+const GATEWAY_TTL: Duration = Duration::from_secs(10);
 /// ...and while it does not (the network may have changed).
 const GATEWAY_RETRY: Duration = Duration::from_secs(5);
 /// Use the other anchor after this many unanswered pings in a row.
@@ -73,6 +73,9 @@ pub struct Sample {
     /// The target is in a private network: reaching it says nothing about the
     /// internet.
     pub target_local: bool,
+    /// The connection in use, or the last known one: an unplugged cable takes
+    /// the route, and with it the answer, away.
+    pub link: Option<LinkKind>,
 }
 
 /// Where a fault is.
@@ -90,9 +93,15 @@ pub enum Place {
 }
 
 impl Place {
-    pub fn label(self) -> &'static str {
+    /// `link` is the connection that was in use.
+    pub fn label(self, link: Option<LinkKind>) -> &'static str {
         match self {
-            Place::Local => "your Wi-Fi or router",
+            Place::Local => match link {
+                Some(LinkKind::Wifi) => "your Wi-Fi or router",
+                Some(LinkKind::Ethernet) => "your cable or router",
+                Some(LinkKind::Mobile) => "your mobile connection",
+                _ => "your Wi-Fi, cable or router",
+            },
             Place::Provider => "your provider or modem",
             Place::Network => "your router or provider",
             Place::Dns => "the DNS name lookup",
@@ -223,6 +232,8 @@ pub struct Prober {
     port: u16,
     gateway: Gateway,
     gateway_read: Option<Instant>,
+    /// Last known connection.
+    link: Option<LinkKind>,
     /// Only a router that answered before can be "down".
     router_seen: Option<IpAddr>,
     router_up: bool,
@@ -245,6 +256,7 @@ impl Prober {
             port,
             gateway: Gateway::Hidden,
             gateway_read: None,
+            link: None,
             router_seen: None,
             router_up: false,
             internet_seen: false,
@@ -303,6 +315,7 @@ impl Prober {
             target,
             no_address: target_ip.is_none(),
             target_local: target_ip.is_some_and(is_local),
+            link: self.link,
         }
     }
 
@@ -311,7 +324,13 @@ impl Prober {
         if self.gateway_read.is_some_and(|t| t.elapsed() < ttl) {
             return;
         }
-        self.gateway = tokio::task::spawn_blocking(read_gateway).await.unwrap_or(Gateway::Hidden);
+        let read = || {
+            let (gateway, interface) = read_route();
+            (gateway, interface.and_then(|i| link::describe(&i)))
+        };
+        let (gateway, link) = tokio::task::spawn_blocking(read).await.unwrap_or((Gateway::Hidden, None));
+        self.gateway = gateway;
+        self.link = link.map(|l| l.kind).or(self.link);
         self.gateway_read = Some(Instant::now());
     }
 }
@@ -379,19 +398,28 @@ fn is_local(ip: IpAddr) -> bool {
     }
 }
 
+/// The router and the interface of the default route. The interface is a name,
+/// on Windows its IPv4 address.
+type Route = (Gateway, Option<String>);
+const UNREADABLE: Route = (Gateway::Hidden, None);
+
+pub fn default_interface() -> Option<String> {
+    read_route().1
+}
+
 /// The IPv4 default route of this computer.
-fn read_gateway() -> Gateway {
+fn read_route() -> Route {
     if cfg!(target_os = "linux") {
-        return std::fs::read_to_string("/proc/net/route").map_or(Gateway::Hidden, |t| parse_linux(&t));
+        return std::fs::read_to_string("/proc/net/route").map_or(UNREADABLE, |t| parse_linux(&t));
     }
     let run = |program: &str, args: &[&str]| {
         Command::new(program).args(args).stdin(Stdio::null()).stderr(Stdio::piped()).output().ok()
     };
     if cfg!(target_os = "windows") {
         run("route", &["print", "-4", "0.0.0.0"])
-            .map_or(Gateway::Hidden, |o| parse_windows(&String::from_utf8_lossy(&o.stdout)))
+            .map_or(UNREADABLE, |o| parse_windows(&String::from_utf8_lossy(&o.stdout)))
     } else {
-        run("route", &["-n", "get", "default"]).map_or(Gateway::Hidden, |o| {
+        run("route", &["-n", "get", "default"]).map_or(UNREADABLE, |o| {
             parse_macos(&String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr))
         })
     }
@@ -399,7 +427,7 @@ fn read_gateway() -> Gateway {
 
 /// Columns: Iface Destination Gateway Flags RefCnt Use Metric Mask ...
 /// Addresses are little-endian hex.
-fn parse_linux(table: &str) -> Gateway {
+fn parse_linux(table: &str) -> Route {
     let best = table
         .lines()
         .skip(1)
@@ -408,18 +436,20 @@ fn parse_linux(table: &str) -> Gateway {
             if f.len() < 8 || f[1] != "00000000" || f[7] != "00000000" {
                 return None;
             }
-            Some((f[6].parse::<u32>().ok()?, u32::from_str_radix(f[2], 16).ok()?))
+            Some((f[6].parse::<u32>().ok()?, u32::from_str_radix(f[2], 16).ok()?, f[0]))
         })
-        .min_by_key(|(metric, _)| *metric);
+        .min_by_key(|(metric, ..)| *metric);
     match best {
-        None => Gateway::None,
-        Some((_, 0)) => Gateway::Hidden,
-        Some((_, ip)) => Gateway::Addr(Ipv4Addr::from(ip.to_le_bytes()).into()),
+        None => (Gateway::None, None),
+        Some((_, 0, interface)) => (Gateway::Hidden, Some(interface.into())),
+        Some((_, ip, interface)) => {
+            (Gateway::Addr(Ipv4Addr::from(ip.to_le_bytes()).into()), Some(interface.into()))
+        }
     }
 }
 
 /// Rows: 0.0.0.0 0.0.0.0 <gateway, or a translated "On-link"> <interface> <metric>
-fn parse_windows(table: &str) -> Gateway {
+fn parse_windows(table: &str) -> Route {
     table
         .lines()
         .filter_map(|line| {
@@ -429,19 +459,22 @@ fn parse_windows(table: &str) -> Gateway {
             }
             // Persistent routes have no interface and a word as metric.
             let metric = f[f.len() - 1].parse::<u32>().ok()?;
-            Some((metric, f[2].parse().map_or(Gateway::Hidden, Gateway::Addr)))
+            let gateway = f[2].parse().map_or(Gateway::Hidden, Gateway::Addr);
+            // Counted from the end: "On-link" can be several words.
+            Some((metric, gateway, f[f.len() - 2]))
         })
-        .min_by_key(|(metric, _)| *metric)
-        .map_or(Gateway::None, |(_, g)| g)
+        .min_by_key(|(metric, ..)| *metric)
+        .map_or((Gateway::None, None), |(_, gateway, interface)| (gateway, Some(interface.into())))
 }
 
-fn parse_macos(out: &str, err: &str) -> Gateway {
-    let gateway = out.lines().find_map(|l| l.trim().strip_prefix("gateway:"));
-    match gateway.map(|g| g.trim().parse()) {
+fn parse_macos(out: &str, err: &str) -> Route {
+    let field = |name: &str| out.lines().find_map(|l| l.trim().strip_prefix(name)).map(str::trim);
+    let gateway = match field("gateway:").map(str::parse) {
         Some(Ok(ip)) => Gateway::Addr(ip),
         _ if err.contains("not in table") => Gateway::None,
         _ => Gateway::Hidden,
-    }
+    };
+    (gateway, field("interface:").map(Into::into))
 }
 
 #[cfg(test)]
@@ -449,7 +482,7 @@ pub mod tests {
     use super::*;
 
     pub fn sample(router: Reach, internet: Reach, target: Reach) -> Sample {
-        Sample { at: 0, connected: true, router, internet, target, no_address: false, target_local: false }
+        Sample { at: 0, connected: true, router, internet, target, no_address: false, target_local: false, link: None }
     }
     const OK: Reach = Reach::Ping(5.0);
     use Reach::{Alive, Down, Ping, Unknown};
@@ -525,20 +558,26 @@ pub mod tests {
         let lan = "eth0\t00000000\tFE2BA8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
         let subnet = "eth0\t002BA8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
         let vpn = "tun0\t00000000\t00000000\t0001\t0\t0\t50\t00000000\t0\t0\t0\n";
+        let on = |interface: &str| Some(interface.to_string());
         let addr = |s: &str| Gateway::Addr(s.parse().unwrap());
-        assert_eq!(parse_linux(&format!("{head}{wifi}{lan}{subnet}")), addr("192.168.43.254"));
-        assert_eq!(parse_linux(&format!("{head}{lan}{vpn}")), Gateway::Hidden);
-        assert_eq!(parse_linux(&format!("{head}{subnet}")), Gateway::None);
+        assert_eq!(parse_linux(&format!("{head}{wifi}{lan}{subnet}")), (addr("192.168.43.254"), on("eth0")));
+        assert_eq!(parse_linux(&format!("{head}{wifi}{subnet}")), (addr("192.168.1.1"), on("wlan0")));
+        assert_eq!(parse_linux(&format!("{head}{lan}{vpn}")), (Gateway::Hidden, on("tun0")));
+        assert_eq!(parse_linux(&format!("{head}{subnet}")), (Gateway::None, None));
 
         let win = "Active Routes:\n  0.0.0.0  0.0.0.0  192.168.1.1  192.168.1.23  35\n\
                    0.0.0.0  0.0.0.0  10.0.0.1  10.0.0.9  25\nPersistent Routes:\n  0.0.0.0  0.0.0.0  10.9.9.9  Default\n";
-        assert_eq!(parse_windows(win), addr("10.0.0.1"));
-        assert_eq!(parse_windows("  0.0.0.0  0.0.0.0  Auf Verbindung  10.8.0.2  5\n"), Gateway::Hidden);
-        assert_eq!(parse_windows("Active Routes:\n  None\n"), Gateway::None);
+        assert_eq!(parse_windows(win), (addr("10.0.0.1"), on("10.0.0.9")));
+        assert_eq!(
+            parse_windows("  0.0.0.0  0.0.0.0  Auf Verbindung  10.8.0.2  5\n"),
+            (Gateway::Hidden, on("10.8.0.2"))
+        );
+        assert_eq!(parse_windows("Active Routes:\n  None\n"), (Gateway::None, None));
 
-        assert_eq!(parse_macos("   route to: default\n    gateway: 192.168.1.1\n", ""), addr("192.168.1.1"));
-        assert_eq!(parse_macos("  interface: utun3\n", ""), Gateway::Hidden);
-        assert_eq!(parse_macos("", "route: writing to routing socket: not in table"), Gateway::None);
+        let mac = "   route to: default\n    gateway: 192.168.1.1\n  interface: en0\n";
+        assert_eq!(parse_macos(mac, ""), (addr("192.168.1.1"), on("en0")));
+        assert_eq!(parse_macos("  interface: utun3\n", ""), (Gateway::Hidden, on("utun3")));
+        assert_eq!(parse_macos("", "route: writing to routing socket: not in table"), (Gateway::None, None));
     }
 
     #[tokio::test]

@@ -195,7 +195,7 @@ impl TuiState {
                 let (records, event) = self.tracker.push(sample);
                 match event {
                     Some(history::Event::Lost(place)) => {
-                        self.log(format!("connection lost: {}", place.label()));
+                        self.log(format!("connection lost: {}", place.label(sample.link)));
                     }
                     Some(history::Event::Back { secs }) => {
                         self.log(format!("connection back after {}", history::span(secs)));
@@ -222,6 +222,10 @@ impl TuiState {
                     if let Some(e) = e.as_ref().filter(|_| name == "dns" || !no_address) {
                         self.error(format!("{name}: {e}"));
                     }
+                }
+                let network = |r: &Report| r.network.as_ref().map_or("none".into(), |n| n.to_string());
+                if let Some(old) = self.latest.as_ref().map(network).filter(|old| *old != network(&r)) {
+                    self.log(format!("network changed: {old} -> {}", network(&r)));
                 }
                 let checked = format!("{} checked in {:.0} ms", r.host, r.run_ms);
                 self.latest = Some(*r);
@@ -296,14 +300,15 @@ impl TuiState {
 
     /// Adds where the problem is.
     fn locate(&self, mut found: Vec<Issue>) -> Vec<Issue> {
+        let link = self.path.latest().and_then(|s| s.link);
         match self.path.fault() {
             // Everything the checks found follows from this.
             Some(p @ (Place::Local | Place::Provider | Place::Network)) => {
-                return vec![issues::fault(p, &self.target)];
+                return vec![issues::fault(p, &self.target, link)];
             }
             Some(Place::Target) => {
                 for i in found.iter_mut().filter(|i| i.code == "unreachable") {
-                    *i = issues::fault(Place::Target, &self.target);
+                    *i = issues::fault(Place::Target, &self.target, link);
                 }
             }
             // The DNS findings of the check already say it, with the reason.
@@ -312,8 +317,8 @@ impl TuiState {
         if let Some(part) = self.path.slow_part() {
             for i in &mut found {
                 if matches!(i.code.as_str(), "packet_loss" | "high_latency" | "high_jitter") {
-                    i.message += &format!(" (cause: {})", part.label());
-                    if let Some(advice) = issues::slow_advice(part) {
+                    i.message += &format!(" (cause: {})", part.label(link));
+                    if let Some(advice) = issues::slow_advice(part, link) {
                         i.advice = advice.into();
                     }
                 }
@@ -903,8 +908,8 @@ fn way_line(path: &PathView) -> Line<'static> {
     }
     spans.push(Span::from("   "));
     spans.push(match (path.fault(), path.slow_part(), path::locate(s)) {
-        (Some(p), _, _) => format!("Fault: {}", p.label()).red().bold(),
-        (_, Some(p), _) => format!("Slow: {}", p.label()).yellow().bold(),
+        (Some(p), _, _) => format!("Fault: {}", p.label(s.link)).red().bold(),
+        (_, Some(p), _) => format!("Slow: {}", p.label(s.link)).yellow().bold(),
         // Not confirmed yet.
         (_, _, Some(_)) => "checking...".yellow(),
         _ => "all good".green(),
@@ -921,12 +926,21 @@ fn draw_header(f: &mut Frame, area: Rect, state: &TuiState) {
         (None, true) => "PAUSED".yellow().bold(),
         (None, false) => "LIVE".green().bold(),
     };
-    let line = Line::from(vec![
-        "Network Monitoring Dashboard".bold(),
-        Span::from(format!("  {}  ", state.target)),
-        status,
-    ]);
-    f.render_widget(Paragraph::new(line).centered(), area);
+    let line = |network: String| {
+        Line::from(vec![
+            "Network Monitoring Dashboard".bold(),
+            Span::from(format!("  {}  ", state.target)),
+            network.cyan().bold(),
+            status.clone(),
+        ])
+    };
+    let network = state.latest.as_ref().and_then(|r| r.network.as_ref());
+    let mut full = line(network.map_or(String::new(), |n| format!("{n}  ")));
+    if full.width() > area.width as usize {
+        // Whether it is Wi-Fi or Ethernet matters more than the name.
+        full = line(network.map_or(String::new(), |n| format!("{}  ", n.kind.label())));
+    }
+    f.render_widget(Paragraph::new(full).centered(), area);
 }
 
 fn draw_buttons(f: &mut Frame, root: Rect, state: &TuiState) {
@@ -1047,6 +1061,9 @@ fn draw_report(f: &mut Frame, root: Rect, state: &TuiState) {
         Some(r) => lines.push(Line::from(format!("Last check: {}", r.timestamp))),
         None => lines.push(Line::from("No results yet.")),
     }
+    if let Some(n) = state.latest.as_ref().and_then(|r| r.network.as_ref()) {
+        lines.push(Line::from(format!("Network: {n}")));
+    }
     lines.push(Line::default());
     for (label, value) in metrics(state, 24) {
         let mut line = Line::from(format!("{label:<15}").bold());
@@ -1069,6 +1086,7 @@ fn draw_report(f: &mut Frame, root: Rect, state: &TuiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::{Link, LinkKind};
     use crate::report::{DnsReport, HttpReport, PingReport, TcpReport};
     use ratatui::backend::TestBackend;
 
@@ -1078,6 +1096,7 @@ mod tests {
             target: "example.com".into(),
             host: "example.com".into(),
             run_ms: 100.0,
+            network: Some(Link { kind: LinkKind::Ethernet, name: "eth0".into() }),
             ping: PingReport {
                 method: "icmp".into(), transmitted: 4, received: 4, loss_pct: 0.0,
                 min_ms: 10.0, avg_ms: 12.0, max_ms: 15.0, jitter_ms: 1.0, rtts_ms: vec![], error: None,
@@ -1128,6 +1147,26 @@ mod tests {
                 assert!(screen.contains(section), "{section} missing at {w}x{h}:\n{screen}");
             }
         }
+    }
+
+    #[test]
+    fn the_network_in_use_is_shown_and_changes_are_logged() {
+        let mut s = state();
+        s.apply(Update::Checks(Box::new(report())));
+        assert!(render(&s, 80, 24).contains("Ethernet (eth0)"));
+        // Too narrow for the name, but the kind stays.
+        let narrow = render(&s, 60, 24);
+        assert!(narrow.contains("Ethernet  LIVE") && !narrow.contains("eth0"), "{narrow}");
+        assert!(!s.logs.iter().any(|l| l.contains("network changed")));
+
+        let mut r = report();
+        r.network = Some(Link { kind: LinkKind::Wifi, name: "wlan0".into() });
+        s.apply(Update::Checks(Box::new(r)));
+        assert!(render(&s, 80, 24).contains("Wi-Fi (wlan0)"));
+        assert!(s.logs.iter().any(|l| l.ends_with("network changed: Ethernet (eth0) -> Wi-Fi (wlan0)")));
+
+        s.show_report = true;
+        assert!(render(&s, 100, 40).contains("Network: Wi-Fi (wlan0)"));
     }
 
     #[test]
@@ -1319,7 +1358,7 @@ mod tests {
     fn go(s: &mut TuiState, n: i64, from: i64, router: Reach, internet: Reach, target: Reach) {
         for i in 0..n {
             let sample = path::tests::sample(router, internet, target);
-            s.apply(Update::Path(Sample { at: from + i, ..sample }));
+            s.apply(Update::Path(Sample { at: from + i, link: Some(LinkKind::Ethernet), ..sample }));
         }
     }
 
@@ -1336,7 +1375,7 @@ mod tests {
         go(&mut s, 5, 0, ok, ok, ok);
         for (router, internet, code, text) in [
             (ok, Reach::Down, "provider_down", "your provider or modem"),
-            (Reach::Down, Reach::Down, "local_network_down", "your Wi-Fi or router"),
+            (Reach::Down, Reach::Down, "local_network_down", "your cable or router"),
             (ok, ok, "target_down", "only the target"),
         ] {
             go(&mut s, 3, 10, router, internet, Reach::Down);
@@ -1379,7 +1418,7 @@ mod tests {
         assert!(s.logs.iter().any(|l| l.contains("connection back after 20 s")), "{:?}", s.logs);
         s.history = Some(s.history_lines());
         let screen = render(&s, 80, 24);
-        assert!(screen.contains("1 outage of 20 s:") && screen.contains("your provider or modem"), "{screen}");
+        assert!(screen.contains("1 outage of 20 s:") && screen.contains("20 s on Ethernet: your provider or modem"), "{screen}");
         assert!(s.close_popup() && s.history.is_none());
         let records = s.tracker.finish();
         s.store(&records);

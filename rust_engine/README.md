@@ -10,7 +10,7 @@ an honest, machine-readable report.
 
 ```bash
 cargo build --release          # → target/release/network_tool
-cargo test                     # 43 loopback-only tests (no internet needed)
+cargo test                     # 86 loopback-only tests (no internet needed)
 cargo clippy --all-targets     # lint gate: must stay warning-free
 
 ./target/release/network_tool -t example.com          # one-shot
@@ -36,6 +36,7 @@ Exit codes: `0` clean · `2` issues detected · `1` usage error.
 | `speed.rs` | streamed Cloudflare `__down`/`__up` with a hard deadline |
 | `issues.rs` | judges all checks together: one finding per cause, with advice |
 | `path.rs` | "Where's the problem?": probes router, internet and target, locates the fault |
+| `link.rs` | names the connection in use: Wi-Fi, Ethernet, mobile, VPN |
 | `history.rs` | outage history: records to a local JSONL file, summary for `h` and `--history` |
 | `report.rs` | JSON schema: full `Report` + Go-compatible flat `Metrics` |
 | `tui.rs` | ratatui dashboard: button bar, metric grid, baseline, issues, recommendations, event log |

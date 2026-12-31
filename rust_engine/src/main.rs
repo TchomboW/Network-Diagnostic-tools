@@ -243,7 +243,7 @@ fn print_path(s: &path::Sample, target: &str) {
         hop("target", s.target)
     );
     if let Some(place) = path::locate(s) {
-        let i = issues::fault(place, target);
+        let i = issues::fault(place, target, s.link);
         println!("        {}. {}", i.message, i.advice);
     }
     println!();
@@ -251,6 +251,11 @@ fn print_path(s: &path::Sample, target: &str) {
 
 fn print_report(r: &Report, run: u64, verbose: bool) {
     println!("--- Run #{run} ({}) ---", r.timestamp);
+
+    match &r.network {
+        Some(n) => println!("[NET  ] {n}"),
+        None => println!("[NET  ] no connection found"),
+    }
 
     let p = &r.ping;
     if p.received > 0 {

@@ -4,6 +4,7 @@
 //! One JSON object per line: an `Outage`, or `Stats` over a few minutes. The
 //! file never leaves this computer.
 
+use crate::link::LinkKind;
 use crate::path::{self, Place, Sample, FAULT_SAMPLES};
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,9 @@ pub struct Outage {
     /// Still down when it was last observed.
     #[serde(default)]
     pub ongoing: bool,
+    /// The connection in use when it began. Older records do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,6 +82,8 @@ pub struct Tracker {
     group: Vec<Sample>,
     /// Failed samples in a row.
     failing: Vec<(i64, Place)>,
+    /// The connection before `failing` began; it may change during an outage.
+    link: Option<LinkKind>,
     /// A target that never answered (e.g. a typo) has no outages.
     target_seen: bool,
 }
@@ -98,6 +104,7 @@ impl Tracker {
             .filter(|p| self.target_seen || !matches!(p, Place::Target | Place::Dns));
         match place {
             Some(p) => {
+                self.link = self.link.or(s.link);
                 self.failing.push((s.at, p));
                 if self.failing.len() == FAULT_SAMPLES {
                     event = Some(Event::Lost(p));
@@ -109,6 +116,7 @@ impl Tracker {
                     done.push(Record::Outage(o));
                 }
                 self.failing.clear();
+                self.link = s.link;
             }
         }
 
@@ -131,6 +139,7 @@ impl Tracker {
         let records = self.pending();
         self.group.clear();
         self.failing.clear();
+        self.link = None;
         records
     }
 
@@ -142,7 +151,7 @@ impl Tracker {
         let mut votes = BTreeMap::new();
         self.failing.iter().for_each(|(_, p)| *votes.entry(*p).or_insert(0) += 1);
         let place = votes.into_iter().max_by_key(|(_, n)| *n)?.0;
-        Some(Outage { start: self.failing[0].0, end, place, target: self.target.clone(), ongoing })
+        Some(Outage { start: self.failing[0].0, end, place, target: self.target.clone(), ongoing, link: self.link })
     }
 
     fn stats(&self, end: i64) -> Option<Record> {
@@ -281,11 +290,12 @@ pub fn summary(records: &[Record], since: i64, max_outages: usize) -> Vec<String
         });
         for o in outages.iter().rev().take(max_outages) {
             let place = match o.place {
-                Place::Target | Place::Dns => format!("{} ({})", o.place.label(), o.target),
-                p => p.label().into(),
+                Place::Target | Place::Dns => format!("{} ({})", o.place.label(o.link), o.target),
+                p => p.label(o.link).into(),
             };
             let end = if o.ongoing { ", not over when last seen" } else { "" };
-            lines.push(format!("  {}  {}: {place}{end}", local(o.start, "%a %d %b %H:%M"), span(secs(o))));
+            let on = o.link.map_or(String::new(), |l| format!(" on {}", l.label()));
+            lines.push(format!("  {}  {}{on}: {place}{end}", local(o.start, "%a %d %b %H:%M"), span(secs(o))));
         }
         if outages.len() > max_outages {
             lines.push(format!("  ...and {} earlier", outages.len() - max_outages));
@@ -343,7 +353,7 @@ mod tests {
     }
     fn outage(start: i64, secs: i64) -> Record {
         Record::Outage(Outage {
-            start, end: start + secs, place: Place::Provider, target: "example.com".into(), ongoing: false,
+            start, end: start + secs, place: Place::Provider, target: "example.com".into(), ongoing: false, link: None,
         })
     }
     fn stats(start: i64, internet_ms: f64) -> Record {
@@ -369,8 +379,35 @@ mod tests {
         assert!(matches!(&t.pending()[0], Record::Outage(o) if o.ongoing && o.end == 14));
         let (records, event) = t.push(good(50));
         assert_eq!(event, Some(Event::Back { secs: 40 }));
-        let expected = Outage { start: 10, end: 50, place: Place::Local, target: "example.com".into(), ongoing: false };
+        let expected = Outage { start: 10, end: 50, place: Place::Local, target: "example.com".into(), ongoing: false, link: None };
         assert_eq!(records, [Record::Outage(expected)]);
+    }
+
+    #[test]
+    fn an_outage_keeps_the_connection_it_began_on() {
+        let on = |s: Sample, link| Sample { link: Some(link), ..s };
+        let down = |t| at(t, Reach::Down, Reach::Down, Reach::Down);
+        let mut t = Tracker::new("example.com");
+        t.push(on(good(0), LinkKind::Ethernet));
+        t.push(on(down(1), LinkKind::Ethernet));
+        // The cable is out; the computer changes to Wi-Fi.
+        (2..5).for_each(|i| drop(t.push(on(down(i), LinkKind::Wifi))));
+        let (records, _) = t.push(on(good(5), LinkKind::Wifi));
+        let text = summary(&records, 0, 5).join("\n");
+        assert!(text.contains("4 s on Ethernet: your cable or router"), "{text}");
+        let json = serde_json::to_string(&records[0]).unwrap();
+        assert!(json.contains(r#""link":"ethernet""#), "{json}");
+
+        // The next one counts for the new connection.
+        (6..9).for_each(|i| drop(t.push(on(down(i), LinkKind::Wifi))));
+        assert!(matches!(&t.pending()[0], Record::Outage(o) if o.link == Some(LinkKind::Wifi)));
+    }
+
+    #[test]
+    fn records_from_before_the_connection_was_saved_still_load() {
+        let old = r#"{"kind":"outage","start":1,"end":9,"place":"local","target":"example.com"}"#;
+        let r: Record = serde_json::from_str(old).unwrap();
+        assert!(summary(&[r], 0, 5).join("\n").contains("8 s: your Wi-Fi, cable or router"));
     }
 
     #[test]

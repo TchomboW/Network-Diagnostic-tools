@@ -19,6 +19,7 @@ pub mod history;
 pub mod http;
 pub mod icmp;
 pub mod issues;
+pub mod link;
 pub mod path;
 pub mod report;
 pub mod speed;

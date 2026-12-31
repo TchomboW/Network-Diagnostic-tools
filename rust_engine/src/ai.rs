@@ -188,7 +188,7 @@ mod tests {
         let url = format!("https://{host}/x");
         let e = |s: &str| Some(format!("{url} 10.1.2.3 {host}: {s}"));
         let mut r = Report {
-            timestamp: "t".into(), target: url.clone(), host: host.into(), run_ms: 1.0,
+            timestamp: "t".into(), target: url.clone(), host: host.into(), run_ms: 1.0, network: None,
             ping: PingReport {
                 method: "icmp".into(), transmitted: 4, received: 0, loss_pct: 100.0, min_ms: 0.0,
                 avg_ms: 0.0, max_ms: 0.0, jitter_ms: 0.0, rtts_ms: vec![], error: None,
