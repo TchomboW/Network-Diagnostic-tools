@@ -1,13 +1,13 @@
 # Network Diagnostic Tools
 
-Cross-platform network diagnostics: **real ICMP ping** (loss + jitter), DNS resolution with TTL cache, TCP connectivity, HTTP time-to-first-byte, and Cloudflare-backed speed tests — with a CLI, an interactive **TUI**, and a **self-contained web dashboard**.
+Cross-platform network diagnostics: **real ICMP ping** (loss + jitter), DNS resolution with TTL cache, TCP connectivity, HTTP time-to-first-byte, and Cloudflare-backed speed tests. It says **where a fault is** (your Wi-Fi, your provider or the target) and keeps an **outage history** — with a CLI, an interactive **TUI**, and a **self-contained web dashboard**.
 
 This repo ships **three implementations**:
 
 | Implementation | Role | Status |
 |---|---|---|
 | **Rust engine** (`rust_engine/`, v0.3.1) | ★ primary — the released binary: parallel checks, single static executable, TUI + web + JSON + benchmark mode | released via CI |
-| **Go engine** (`cmd/`, v0.2.0) | full-featured source implementation — same feature set as Rust (parallel, real ICMP + labeled fallback, DNS cache, jitter/loss, JSON, exit codes, web dashboard) | source-maintained |
+| **Go engine** (`cmd/`, v0.2.0) | source implementation with the same core checks as Rust, but without fault location, outage history and Ask AI (parallel, real ICMP + labeled fallback, DNS cache, jitter/loss, JSON, exit codes, web dashboard) | source-maintained |
 | **Python checker** (`network-diagnostic.py`) | minimal fast checker — single file, **stdlib only**, parallel checks, no speed test by design | source-maintained |
 
 The retired v0.1.0 Go original remains in git history and in the [v0.1.0 release](https://github.com/TchomboW/Network-Diagnostic-tools/releases/tag/v0.1.0).
@@ -124,6 +124,8 @@ Output:
 
 ```
 $ network_tool -t cloudflare.com
+[PATH ] router 0.4 ms > internet 2.9 ms > target 7.1 ms
+
 --- Run #1 (2026-12-08T07:24:00Z) ---
 [PING ] 4/4 probes, 0.0% loss | min 6.9 / avg 67.8 / max 127.5 ms | jitter 55.0 ms (icmp)
 [DNS  ] cloudflare.com in 22.4 ms -> 104.16.132.229, 104.16.133.229
@@ -313,7 +315,10 @@ Network-Diagnostic-tools/
 │   │   ├── icmp.rs                 # raw ICMP + labeled TCP fallback + jitter/loss stats
 │   │   ├── dns.rs                  # resolver with TTL cache
 │   │   ├── tcp.rs  http.rs  speed.rs
-│   │   ├── issues.rs               # threshold-based issue detection
+│   │   ├── issues.rs               # judges all checks together: one finding per cause
+│   │   ├── path.rs                 # "Where's the problem?": router, internet, target
+│   │   ├── history.rs              # outage history file and summary
+│   │   ├── ai.rs                   # Ask AI
 │   │   ├── report.rs               # JSON schema (flat metrics + full report)
 │   │   ├── tui.rs                  # ratatui dashboard
 │   │   ├── web.rs                  # axum API + embedded UI
@@ -323,6 +328,7 @@ Network-Diagnostic-tools/
 │   └── tests/integration.rs        # end-to-end loopback tests
 ├── cmd/                            # Go engine CLI (web dashboard embedded)
 │   ├── main.go                     # parallel fan-out, ICMP+fallback, JSON, exit codes
+│   ├── issues.go                   # the same issue rules for Go
 │   ├── tui/                        # Go TUI — build with -tags tui
 │   └── web/                        # dashboard static assets + template
 ├── utils/                          # Go DNS TTL cache (module network_tool/utils)
@@ -341,9 +347,10 @@ Network-Diagnostic-tools/
 ## Testing
 
 ```bash
-cd rust_engine && cargo test && cargo clippy --all-targets   # 43 tests + lint gate
+cd rust_engine && cargo test && cargo clippy --all-targets   # 78 tests + lint gate
 cargo test -- --ignored                                        # live-internet test (optional)
 
+go test -race ./cmd                                            # Go issue rules
 cd utils && go test -race ./...                                # Go DNS cache suite (race-clean)
 go vet ./cmd/...                                               # Go static analysis
 go build -o /tmp/ndt-go ./cmd && go build -o /tmp/ndt-tui -tags tui ./cmd/tui
