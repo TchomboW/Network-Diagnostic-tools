@@ -145,11 +145,11 @@ pub fn round2(v: f64) -> f64 {
 /// Implemented without a date/time dependency: civil-from-days algorithm
 /// (Howard Hinnant), unit-tested below.
 pub fn utc_now_rfc3339() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    rfc3339_from_unix(secs)
+    rfc3339_from_unix(unix_now())
+}
+
+pub fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 pub fn rfc3339_from_unix(secs: i64) -> String {

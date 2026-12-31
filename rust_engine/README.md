@@ -35,6 +35,8 @@ Exit codes: `0` clean · `2` issues detected · `1` usage error.
 | `http.rs` | status + TTFB (headers), scheme normalization |
 | `speed.rs` | streamed Cloudflare `__down`/`__up` with a hard deadline |
 | `issues.rs` | judges all checks together: one finding per cause, with advice |
+| `path.rs` | "Where's the problem?": probes router, internet and target, locates the fault |
+| `history.rs` | outage history: records to a local JSONL file, summary for `h` and `--history` |
 | `report.rs` | JSON schema: full `Report` + Go-compatible flat `Metrics` |
 | `tui.rs` | ratatui dashboard: button bar, metric grid, baseline, issues, recommendations, event log |
 | `web.rs` | axum API (`/api/metrics|report|history|set-target|toggle-pause`) + embedded UI |

@@ -27,6 +27,7 @@ ping = { version = "0.10", features = ["tokio"] }
 futures-util = "0.3"
 bytes = "1"
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [profile.release]
 opt-level = 3

@@ -53,7 +53,7 @@ fn strip_zone(s: &str) -> String {
     }
 }
 
-/// Parse human durations: "30", "30s", "500ms", "1m", "1m30s", "2h".
+/// Parse human durations: "30", "30s", "500ms", "1m", "1m30s", "2h", "7d".
 /// Bare numbers mean seconds. Returns None on garbage.
 pub fn parse_duration(input: &str) -> Option<Duration> {
     let s = input.trim();
@@ -103,6 +103,10 @@ pub fn parse_duration(input: &str) -> Option<Duration> {
                 total_secs += val * 3600;
                 matched_any = true;
             }
+            'd' => {
+                total_secs += val * 86_400;
+                matched_any = true;
+            }
             _ => return None,
         }
         i += 1;
@@ -145,6 +149,7 @@ mod tests {
         assert_eq!(parse_duration("1m"), Some(Duration::from_secs(60)));
         assert_eq!(parse_duration("1m30s"), Some(Duration::from_secs(90)));
         assert_eq!(parse_duration("2h"), Some(Duration::from_secs(7200)));
+        assert_eq!(parse_duration("7d"), Some(Duration::from_secs(604_800)));
         assert_eq!(parse_duration("90s500ms"), Some(Duration::from_millis(90_500)));
         assert_eq!(parse_duration("garbage"), None);
         assert_eq!(parse_duration(""), None);

@@ -1,6 +1,7 @@
 //! Issue detection: turns a Report into ranked, machine-readable findings.
 //! Pure functions — fully unit-tested, no I/O.
 
+use crate::path::Place;
 use crate::report::{Issue, Report, SpeedReport};
 
 pub const LATENCY_WARN_MS: f64 = 200.0;
@@ -23,6 +24,48 @@ pub fn warn(code: &str, message: String, advice: &str) -> Issue {
 
 fn err(code: &str, message: String, advice: &str) -> Issue {
     issue("error", code, message, advice)
+}
+
+/// What to do about losses or delays that come from `place`.
+pub fn slow_advice(place: Place) -> Option<&'static str> {
+    match place {
+        Place::Local => Some("It starts at your end: move closer to the Wi-Fi or use a cable, then restart the router."),
+        Place::Provider => Some("Your own network is fine: restart the modem. If it stays, show your provider the history (h)."),
+        Place::Target => Some("Your connection is fine: the target, or the way to it, is slow. Nothing to fix here."),
+        Place::Network | Place::Dns => None,
+    }
+}
+
+/// A part of the way to the target is down.
+pub fn fault(place: Place, target: &str) -> Issue {
+    let (code, message, advice) = match place {
+        Place::Local => (
+            "local_network_down",
+            "The problem is at your end: Wi-Fi, cable or router".to_string(),
+            "Your router cannot be reached: check the Wi-Fi or cable, then restart the router.",
+        ),
+        Place::Provider => (
+            "provider_down",
+            "The problem is behind your router: modem, line or provider".to_string(),
+            "Your router answers, but the internet does not: restart the modem, then check your provider's outage page.",
+        ),
+        Place::Network => (
+            "network_down",
+            "Nothing on the internet answers".to_string(),
+            "The router does not answer tests, so this is either your own network or the provider: try another device.",
+        ),
+        Place::Dns => (
+            "dns_down",
+            format!("The internet works, but the name {target} has no address"),
+            "Check the spelling, or try another DNS resolver such as 1.1.1.1.",
+        ),
+        Place::Target => (
+            "target_down",
+            format!("The internet works, only {target} does not answer"),
+            "Your connection is fine: the target is down or blocks you. Wait, or ask whoever runs it.",
+        ),
+    };
+    err(code, message, advice)
 }
 
 pub fn is_problem(i: &Issue) -> bool {

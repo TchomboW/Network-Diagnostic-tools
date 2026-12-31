@@ -14,6 +14,10 @@ The retired v0.1.0 Go original remains in git history and in the [v0.1.0 release
 
 ## Unreleased
 
+**New: Where's the problem?** — `--tui` tests your router, the internet and the target side by side, and says which part is at fault. A single run shows it as `[PATH ]`. (Rust engine)
+
+**New: outage history** — `--tui` records outages and latency in a file on your computer. Press `h`, or run `network_tool --history 7d`. (Rust engine)
+
 **New: Ask AI** — press `a` in `--tui` for a short AI conclusion, shown in the dashboard. No account, key or local model needed: it uses the free models of the Kilo AI Gateway, which may log questions and use them to improve services. If that is unavailable, press `b` to open the same question in Google AI Mode, or paste it into any other AI. The question contains measurements and findings, never the target's name or address. Nothing is sent until you press `a`.
 
 **More accurate issues and recommendations** (Rust and Go engines)
@@ -90,8 +94,9 @@ network_tool [OPTIONS]
 Modes (pick one):
   (default)            one diagnostic run, then exit
   --watch              keep running every --interval (or --duration Ns then exit)
-  --tui                interactive terminal dashboard (p pause · r run now · R restart · g report · a ask AI · q quit)
+  --tui                interactive terminal dashboard (p pause · r run now · R restart · g report · h history · a ask AI · q quit)
   --web [--port P]     browser dashboard at http://localhost:P (default 8080)
+  --history [PERIOD]   show outages recorded by --tui, e.g. 7d (default: 24h)
   --bench N            run N full diagnostics, print min/avg/p95/max timing table
 
 Checks:
@@ -104,6 +109,8 @@ Checks:
       --no-speed       skip the bandwidth test
       --speed-interval D  how often --tui repeats the speed test (default: 5m)
       --speed-bytes N  speed-test download size     (default: 7500000)
+
+      --no-history     do not record outages while --tui is open
 
 Output:
       --json           JSON report (single: pretty object; watch: NDJSON lines)
@@ -142,9 +149,46 @@ network_tool --tui --speed-interval 1m     # speed test every minute
 | `r` | run every check now |
 | `R` | restart the session and measure a new baseline |
 | `g` | show the report |
+| `h` | show the outage history of the last day and week |
 | `a` | ask an AI about the results (`b` in the popup: ask in the browser instead) |
 | `q` | quit |
 | Tab / arrows + Enter, or mouse | use the buttons |
+
+#### Where's the problem?
+
+The line below the buttons shows every part of the way:
+
+```
+You > Router 1 ms > Internet DOWN > Target DOWN   Fault: your provider or modem
+```
+
+| Router | Internet | Target | Fault |
+|---|---|---|---|
+| no answer | no answer | no answer | your Wi-Fi or router |
+| answers | no answer | no answer | your provider or modem |
+| never answered | no answer | no answer | your router or provider (cannot be told apart) |
+| any | answers | no answer | only the target, or its DNS name |
+
+- "Answers" means a ping reply, or a TCP connection for hosts that block ping. "Internet" is `1.1.1.1`, with `8.8.8.8` as backup.
+- A fault needs 3 failed samples in a row, about 5 seconds. Shorter drops only show up as packet loss.
+- If everything answers but slowly or with losses, the line shows `Slow:` and the part where it starts.
+- The router is found from the IPv4 default route. Behind a VPN it may show as `?`.
+
+#### Outage history
+
+```
+$ network_tool --history
+=== Outage history, last 1 d ===
+Watched for 9 h 12 min.
+2 outages, 1 min 10 s in total, longest 40 s:
+  Thu 31 Dec 03:12  30 s: your provider or modem
+  Wed 30 Dec 21:04  40 s: your Wi-Fi or router
+Internet ping 5 ms on average; slowest hour Wed 21:00: 48 ms.
+Lost pings to the internet, outages included: 0.2%.
+```
+
+- It is recorded only while `--tui` is open and not paused. Times are local. `--no-history` turns it off.
+- It stays on your computer, for 90 days, and contains the names of your targets: `~/.local/state/network_tool/history.jsonl` on Linux, `~/Library/Application Support/network_tool/` on macOS, `%LOCALAPPDATA%\network_tool\` on Windows.
 
 #### Ask AI
 
