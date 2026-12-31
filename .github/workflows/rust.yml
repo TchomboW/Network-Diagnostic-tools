@@ -1,0 +1,108 @@
+name: rust
+
+# Lint, tests and a real run on every system the engine is released for.
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "rust_engine/**"
+      - ".github/workflows/rust.yml"
+      - ".github/check_network.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: rust_engine
+
+      - name: Lint
+        working-directory: rust_engine
+        run: cargo clippy --locked --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/log.txt"
+
+      - name: Tests
+        working-directory: rust_engine
+        run: cargo test --locked 2>&1 | tee "$RUNNER_TEMP/log.txt"
+
+      - name: Show what failed on the run page
+        if: failure()
+        run: |
+          grep -E -A4 '^error|panicked at|\.\.\. FAILED' "$RUNNER_TEMP/log.txt" | head -60 > "$RUNNER_TEMP/short.txt" || true
+          echo "::error::$(sed ':a;N;$!ba;s/%/%25/g;s/\r//g;s/\n/%0A/g' "$RUNNER_TEMP/short.txt")"
+
+      - name: The program finds the connection in use
+        working-directory: rust_engine
+        run: |
+          cargo build --locked
+          python3 ../.github/check_network.py target/debug/network_tool
+
+  # The released .exe is cross-built, so test that one too.
+  windows-exe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: rust_engine
+
+      - name: Install mingw-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64
+
+      - name: Build
+        working-directory: rust_engine
+        run: cargo build --locked --release --target x86_64-pc-windows-gnu
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: network_tool-windows-amd64
+          path: rust_engine/target/x86_64-pc-windows-gnu/release/network_tool.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-exe-run:
+    needs: windows-exe
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: network_tool-windows-amd64
+
+      - name: The program finds the connection in use
+        run: |
+          ./network_tool.exe --version
+          python3 .github/check_network.py ./network_tool.exe
